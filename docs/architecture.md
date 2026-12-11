@@ -60,12 +60,12 @@ radoxv/state (Phase 07 — Pure State & Durable Workflows):
   Layer 0:  state            ──► base.errors, memory   (direct imports ONLY: zero direct I/O, OS, storage, tasks, or sync)
 
 External runtime dependencies (zero cycles):
-  radoxv/storage     (v0.1.0) ──► radoxv/{base,memory,kernels,collections,codec,tasks}
+  radoxv/storage     (v0.1.1) ──► radoxv/{base,memory,kernels,collections,codec,tasks}
   radoxv/tasks       (v0.1.1) ──► radoxv/{base,memory,collections}
   radoxv/codec       (v0.1.1) ──► radoxv/{base,memory,kernels}
   radoxv/collections (v0.1.1) ──► radoxv/{base,memory}
   radoxv/kernels     (v0.2.0) ──► radoxv/{base,memory}
-  radoxv/memory      (v0.1.0) ──► radoxv/base
+  radoxv/memory      (v0.1.1) ──► radoxv/base
   radoxv/base        (v0.2.2) ──► vlib only
 ```
 
