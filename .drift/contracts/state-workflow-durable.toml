@@ -1,0 +1,93 @@
+drift = "0.3"
+id = "state-workflow-durable"
+intent = "Verify persistent monotonic clock-epoch timers with idempotent replay and conflict rejection, clock domain/epoch mismatch and overflow rejection, LIFO saga compensation resume and uncertain crash reconciliation, and lossless WFS1 checkpoint plus compaction continuity in state.workflow."
+
+[use]
+profile = "state-api@1"
+
+[scope]
+surface = "state.workflow.durable"
+writes = ["journal"]
+reads = ["journal", "clock"]
+indirect = ["caller_compensation_callbacks"]
+
+[bind]
+code = ["workflow/durable.v", "workflow/codec.v"]
+
+[cases.workflow-persistent-timers-survive-reopen-and-cancel]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_persistent_timers"
+when.int_arg = 30
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.bool_secondary = false
+then.items = ["t2"]
+
+[cases.workflow-timer-idempotent-replay-and-conflict-rejected]
+at = ["unit"]
+writes = []
+when.operation = "wf_timer_replay_conflict"
+when.int_arg = 1000
+then.ok = false
+then.error_code = "70116"
+then.category = "conflict"
+then.int_output = 2000
+then.int_secondary = 70116
+then.bool_output = true
+
+[cases.workflow-clock-domain-epoch-mismatch-and-overflow-rejected]
+at = ["unit"]
+writes = []
+when.operation = "wf_clock_epoch_overflow"
+then.ok = false
+then.error_code = "70118"
+then.category = "conflict"
+then.int_secondary = 70118
+then.int_tertiary = 70117
+then.bool_output = true
+
+[cases.workflow-saga-compensation-lifo-and-resume-idempotency]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_saga_lifo_resume"
+when.samples = ["c1", "c2", "c3"]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 70114
+then.bool_output = true
+then.bool_secondary = true
+then.items = ["c3", "c2", "c1"]
+
+[cases.workflow-compensation-crash-uncertain-and-reconcile]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_comp_crash_reconcile"
+then.ok = false
+then.error_code = "70112"
+then.category = "conflict"
+then.int_output = 1
+then.int_secondary = 70111
+then.int_tertiary = 70109
+then.bool_output = true
+
+[cases.workflow-checkpoint-compact-and-reopen-continuity]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_checkpoint_compact"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 70109
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "done"
+
+[approval]
+behavior_ref = "dr2b:4ad3ff06c417"
+assurance_ref = "dr2a:7b8086de536a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T16:02:27Z

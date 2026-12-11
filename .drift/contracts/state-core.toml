@@ -1,0 +1,155 @@
+drift = "0.3"
+id = "state-core"
+intent = "Verify pure deterministic transitions, declarative Effect ordering and validation, Machine monotonic sequencing, owned Snapshot dedup preservation and restore replacement, duplicate and dedup capacity policies, error-atomic reducer and invariant rollback, and fail-closed zero-value and unset-policy rejection in state."
+
+[use]
+profile = "state-api@1"
+
+[scope]
+surface = "state.machine"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["state.v", "machine.v"]
+
+[cases.state-transition-pure-and-effect-order]
+at = ["unit"]
+writes = []
+when.operation = "transition_pure_effects"
+when.int_input = 10
+when.samples = ["charge", "notify"]
+then.ok = true
+then.error_code = ""
+then.int_output = 15
+then.int_secondary = 1
+then.bool_output = true
+then.items = ["charge", "notify"]
+
+[cases.state-machine-monotonic-sequence-and-snapshot-replay]
+at = ["unit"]
+writes = []
+when.operation = "machine_snapshot_replay"
+when.samples = ["5", "7", "3"]
+then.ok = true
+then.error_code = ""
+then.int_output = 15
+then.int_secondary = 3
+then.int_tertiary = 1
+then.bool_output = true
+
+[cases.state-restore-replaces-dedup-and-prune-window]
+at = ["unit"]
+writes = []
+when.operation = "machine_restore_prune"
+when.int_arg = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 2
+then.int_tertiary = 1
+then.bool_output = true
+
+[cases.state-sequence-gap-and-schema-mismatch-atomic]
+at = ["unit"]
+writes = []
+when.operation = "machine_seq_gap_schema"
+when.int_arg = 3
+when.int_extra = 2
+then.ok = false
+then.error_code = "70005"
+then.category = "conflict"
+then.int_output = 10
+then.int_secondary = 70004
+then.int_tertiary = 1
+
+[cases.state-duplicate-event-reject-vs-ignore-idempotent]
+at = ["unit"]
+writes = []
+when.operation = "machine_duplicate_policies"
+when.text_arg = "ev-dup"
+then.ok = false
+then.error_code = "70006"
+then.category = "conflict"
+then.int_output = 10
+then.int_secondary = 0
+then.int_tertiary = 70006
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.state-dedup-capacity-reject-vs-evict-oldest]
+at = ["unit"]
+writes = []
+when.operation = "machine_dedup_capacity"
+when.int_limit = 2
+then.ok = false
+then.error_code = "70008"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.state-invariant-violation-rolls-back-atomically]
+at = ["unit"]
+writes = []
+when.operation = "machine_invariant_rollback"
+when.int_input = -5
+then.ok = false
+then.error_code = "70009"
+then.category = "conflict"
+then.int_output = 10
+then.int_secondary = 1
+then.bool_output = false
+
+[cases.state-reducer-error-cleans-effects-atomically]
+at = ["unit"]
+writes = []
+when.operation = "machine_reducer_error_rollback"
+then.ok = false
+then.error_code = "70010"
+then.category = "conflict"
+then.int_output = 10
+then.int_secondary = 1
+then.bool_output = false
+
+[cases.state-invalid-effect-and-duplicate-key-rejected]
+at = ["unit"]
+writes = []
+when.operation = "effect_invalid_and_limit"
+when.int_limit = 2
+then.ok = false
+then.error_code = "70007"
+then.category = "invalid_input"
+then.int_output = 0
+then.int_secondary = 70008
+then.bool_output = true
+
+[cases.state-snapshot-restore-validation-and-invariant-rejected]
+at = ["unit"]
+writes = []
+when.operation = "snapshot_restore_validate"
+when.int_arg = 4
+then.ok = false
+then.error_code = "70014"
+then.category = "invalid_input"
+then.int_output = 42
+then.int_secondary = 70004
+then.int_tertiary = 70009
+then.bool_output = true
+
+[cases.state-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "zero_and_unset_rejected"
+then.ok = false
+then.error_code = "70002"
+then.category = "invalid_input"
+then.int_output = 70001
+then.int_secondary = 70002
+
+[approval]
+behavior_ref = "dr2b:a250fedbb9c6"
+assurance_ref = "dr2a:f9db2e18f062"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T16:02:27Z

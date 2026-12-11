@@ -1,0 +1,135 @@
+drift = "0.3"
+id = "state-workflow-steps"
+intent = "Verify journal-backed durable workflow step execution and idempotent replay with StepAttempt forwarding, exact-input nondeterministic replay detection, explicit StepIdempotency and tasks.resilience RetryPolicy backoff and quota enforcement, honest crash-after-dispatch recovery under mark_uncertain and retry_if_deduplicated, corrupt history and identity mismatch rejection, state.EffectView bridging with cancellation, and fail-closed zero-value, unset-policy, and closed-run rejection in state.workflow."
+
+[use]
+profile = "state-api@1"
+
+[scope]
+surface = "state.workflow.steps"
+writes = ["journal"]
+reads = ["journal", "clock", "quota"]
+indirect = ["caller_step_callbacks"]
+
+[bind]
+code = ["workflow/workflow.v"]
+
+[cases.workflow-step-execute-and-idempotent-replay]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_step_execute_replay"
+when.text_arg = "charge"
+when.text_extra = "k-chg-1"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.text_output = "charged"
+
+[cases.workflow-nondeterministic-replay-detected]
+at = ["unit"]
+writes = []
+when.operation = "wf_nondeterministic_replay"
+when.text_extra = "k-det"
+then.ok = false
+then.error_code = "70113"
+then.category = "conflict"
+then.int_output = 1
+then.bool_output = true
+
+[cases.workflow-retry-backoff-cap-jitter-and-timer-resume]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_retry_backoff_resume"
+when.int_arg = 42
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.workflow-retry-exhaustion-and-budget-quota]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_retry_exhaust_quota"
+when.int_limit = 2
+then.ok = false
+then.error_code = "70114"
+then.category = "unavailable"
+then.int_output = 2
+then.int_secondary = 70115
+then.int_tertiary = 1
+then.bool_output = true
+
+[cases.workflow-crash-after-dispatch-mark-uncertain-blocks-double-exec]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_crash_mark_uncertain"
+then.ok = false
+then.error_code = "70112"
+then.category = "conflict"
+then.int_output = 1
+then.int_secondary = 70111
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "reconciled"
+
+[cases.workflow-non-idempotent-step-blocks-auto-retry-even-under-dedup-policy]
+at = ["unit"]
+writes = []
+when.operation = "wf_non_idempotent_blocks_dedup"
+then.ok = false
+then.error_code = "70112"
+then.category = "conflict"
+then.int_output = 1
+then.int_secondary = 70113
+
+[cases.workflow-crash-after-dispatch-retry-if-deduplicated]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_crash_retry_dedup"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.text_output = "dedup-ok"
+
+[cases.workflow-corrupt-history-and-torn-tail-recovery]
+at = ["unit"]
+writes = []
+when.operation = "wf_corrupt_torn_tail"
+then.ok = false
+then.error_code = "70110"
+then.category = "corrupt"
+then.int_secondary = 70119
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.workflow-apply-state-effect-bridge-and-cancellation]
+at = ["unit"]
+writes = []
+when.operation = "wf_apply_effect_cancel"
+then.ok = false
+then.error_code = "70106"
+then.category = "canceled"
+then.int_output = 3
+then.int_secondary = 0
+then.int_tertiary = 70104
+then.items = ["executed", "timer_scheduled", "compensation_registered"]
+
+[cases.workflow-zero-value-unset-policy-and-closed-rejected]
+at = ["unit"]
+writes = []
+when.operation = "wf_zero_unset_closed"
+then.ok = false
+then.error_code = "70102"
+then.category = "invalid_input"
+then.int_output = 70101
+then.int_secondary = 70103
+
+[approval]
+behavior_ref = "dr2b:8d80728b2e3f"
+assurance_ref = "dr2a:344b98a3fddc"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T16:02:27Z

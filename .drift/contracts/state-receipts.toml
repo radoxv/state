@@ -1,0 +1,57 @@
+drift = "0.3"
+id = "state-receipts"
+intent = "Verify ReceiptLedger terminal idempotency, conflicting overwrite rejection, explicit reconciliation required for uncertain receipts, absent-key not_found handling, and non-terminal eviction protection under evict_oldest in state."
+
+[use]
+profile = "state-api@1"
+
+[scope]
+surface = "state.receipts"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["receipt.v"]
+
+[cases.state-receipt-ledger-idempotent-and-conflict-rejected]
+at = ["unit"]
+writes = []
+when.operation = "receipt_idempotent_conflict"
+when.text_arg = "k-pay"
+when.text_extra = "ok"
+then.ok = false
+then.error_code = "70012"
+then.category = "conflict"
+then.bool_output = true
+then.text_output = "ok"
+
+[cases.state-receipt-uncertain-requires-explicit-reconcile]
+at = ["unit"]
+writes = []
+when.operation = "receipt_uncertain_reconcile"
+when.text_arg = "k-unc"
+then.ok = false
+then.error_code = "70012"
+then.category = "conflict"
+then.bool_output = true
+then.text_output = "resolved"
+
+[cases.state-receipt-reconcile-absent-and-evict-protects-nonterminal]
+at = ["unit"]
+writes = []
+when.operation = "receipt_absent_and_evict_guard"
+when.int_limit = 2
+then.ok = false
+then.error_code = "70013"
+then.category = "not_found"
+then.int_output = 2
+then.int_secondary = 70012
+then.int_tertiary = 70008
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:0fcf42b1fdc3"
+assurance_ref = "dr2a:bc95f8013763"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T16:02:27Z
