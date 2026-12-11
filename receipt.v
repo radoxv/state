@@ -122,6 +122,18 @@ pub fn (l &ReceiptLedger) get(idempotency_key string) ?ReceiptView {
 	if !l.initialized || idempotency_key == '' {
 		return none
 	}
+	for i in 0 .. l.entries.len {
+		if l.entries[i].key == idempotency_key {
+			return ReceiptView{
+				idempotency_key: l.entries[i].key
+				effect_id:       l.entries[i].effect_id
+				attempt:         l.entries[i].attempt
+				status:          l.entries[i].status
+				error_code:      l.entries[i].error_code
+				result_payload:  l.entries[i].payload
+			}
+		}
+	}
 	return none
 }
 
@@ -133,14 +145,129 @@ pub fn (l &ReceiptLedger) contains(idempotency_key string) bool {
 	return false
 }
 
+fn bytes_equal(a []u8, b []u8) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // record inserts or advances a receipt entry while enforcing terminal idempotency,
 // blocking blind overwrites of .uncertain receipts, and never evicting non-terminal entries.
 pub fn (mut l ReceiptLedger) record(spec ReceiptSpec) !RecordOutcome {
 	if !l.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized receipt ledger')
 	}
-	_ = spec
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if spec.idempotency_key == '' || spec.idempotency_key.len > l.cfg.max_id_bytes
+		|| spec.attempt == 0 || spec.status == .unset {
+		return errors.new_literal(err_receipt_conflict, .conflict, 'invalid receipt spec')
+	}
+	if spec.result_payload.len > l.cfg.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'receipt payload exceeds max_payload_bytes')
+	}
+	mut idx := -1
+	for i in 0 .. l.entries.len {
+		if l.entries[i].key == spec.idempotency_key {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		if spec.effect_id != l.entries[idx].effect_id {
+			return errors.new_literal(err_receipt_conflict, .conflict, 'receipt effect_id mismatch')
+		}
+		if l.entries[idx].status.is_terminal() {
+			if spec.status == l.entries[idx].status && spec.attempt == l.entries[idx].attempt
+				&& spec.error_code == l.entries[idx].error_code
+				&& bytes_equal(spec.result_payload, l.entries[idx].payload) {
+				return .idempotent_hit
+			}
+			return errors.new_literal(err_receipt_conflict, .conflict, 'conflicting overwrite of terminal receipt')
+		}
+		if l.entries[idx].status == .uncertain {
+			return errors.new_literal(err_receipt_conflict, .conflict, 'uncertain receipt requires explicit reconcile')
+		}
+		if l.entries[idx].status == .pending {
+			if spec.status == .pending || spec.attempt != l.entries[idx].attempt {
+				return errors.new_literal(err_receipt_conflict, .conflict, 'invalid transition from pending receipt')
+			}
+			new_payload := clone_u8_slice(spec.result_payload)
+			unsafe {
+				if l.entries[idx].payload.cap > 0 {
+					l.entries[idx].payload.free()
+				}
+			}
+			l.entries[idx].payload = new_payload
+			l.entries[idx].status = spec.status
+			l.entries[idx].error_code = spec.error_code
+			return .recorded
+		}
+		// Existing status is .failed_retryable.
+		if l.entries[idx].attempt == max_u32 {
+			return errors.new_literal(err_overflow, .invalid_input, 'receipt attempt overflow')
+		}
+		if spec.attempt != l.entries[idx].attempt + 1 {
+			return errors.new_literal(err_receipt_conflict, .conflict, 'retry attempt must be previous + 1')
+		}
+		new_payload := clone_u8_slice(spec.result_payload)
+		unsafe {
+			if l.entries[idx].payload.cap > 0 {
+				l.entries[idx].payload.free()
+			}
+		}
+		l.entries[idx].payload = new_payload
+		l.entries[idx].attempt = spec.attempt
+		l.entries[idx].status = spec.status
+		l.entries[idx].error_code = spec.error_code
+		return .recorded
+	}
+	mut victim := -1
+	if l.entries.len >= l.cfg.max_entries {
+		if l.cfg.capacity_policy == .reject_when_full {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'receipt ledger full')
+		}
+		for i in 0 .. l.entries.len {
+			if l.entries[i].status.is_terminal() {
+				victim = i
+				break
+			}
+		}
+		if victim < 0 {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'no evictable terminal receipt')
+		}
+	}
+	// Stage owned copies before freeing any evicted victim entry (safe if spec aliases victim's ReceiptView).
+	new_key := clone_string_copy(spec.idempotency_key)
+	new_payload := clone_u8_slice(spec.result_payload)
+	if victim >= 0 {
+		unsafe {
+			if l.entries[victim].key.len > 0 {
+				l.entries[victim].key.free()
+			}
+			if l.entries[victim].payload.cap > 0 {
+				l.entries[victim].payload.free()
+			}
+		}
+		for j := victim; j + 1 < l.entries.len; j++ {
+			l.entries[j] = l.entries[j + 1]
+		}
+		l.entries.trim(l.entries.len - 1)
+		l.evict_count++
+	}
+	l.entries << ReceiptEntry{
+		key:        new_key
+		effect_id:  spec.effect_id
+		attempt:    spec.attempt
+		status:     spec.status
+		error_code: spec.error_code
+		payload:    new_payload
+	}
+	return .recorded
 }
 
 // reconcile explicitly resolves an existing .uncertain receipt to .succeeded,
@@ -149,12 +276,42 @@ pub fn (mut l ReceiptLedger) reconcile(idempotency_key string, resolved_status R
 	if !l.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized receipt ledger')
 	}
-	_ = idempotency_key
-	_ = resolved_status
-	_ = attempt
-	_ = error_code
-	_ = result_payload
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if idempotency_key == '' || idempotency_key.len > l.cfg.max_id_bytes {
+		return errors.new_literal(err_receipt_conflict, .conflict, 'invalid receipt key')
+	}
+	if result_payload.len > l.cfg.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'receipt payload exceeds max_payload_bytes')
+	}
+	mut idx := -1
+	for i in 0 .. l.entries.len {
+		if l.entries[i].key == idempotency_key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return errors.new_literal(err_receipt_not_found, .not_found, 'receipt not found')
+	}
+	if l.entries[idx].status != .uncertain {
+		return errors.new_literal(err_receipt_conflict, .conflict, 'reconcile requires uncertain receipt')
+	}
+	if resolved_status != .succeeded && resolved_status != .failed_permanent
+		&& resolved_status != .failed_retryable {
+		return errors.new_literal(err_receipt_conflict, .conflict, 'invalid reconcile target status')
+	}
+	if attempt < l.entries[idx].attempt {
+		return errors.new_literal(err_receipt_conflict, .conflict, 'reconcile attempt cannot regress')
+	}
+	new_payload := clone_u8_slice(result_payload)
+	unsafe {
+		if l.entries[idx].payload.cap > 0 {
+			l.entries[idx].payload.free()
+		}
+	}
+	l.entries[idx].payload = new_payload
+	l.entries[idx].status = resolved_status
+	l.entries[idx].attempt = attempt
+	l.entries[idx].error_code = error_code
 }
 
 // destroy frees all owned receipt strings and payloads idempotently under -gc none.

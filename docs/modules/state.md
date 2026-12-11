@@ -276,8 +276,8 @@ pub fn (mut l ReceiptLedger) destroy()
    4. Retained `(event_id, seq)` dedup lookup:
       - Same `event_id` with **different `seq`** -> ALWAYS `err_duplicate_event` (`70006`).
       - Same `event_id` with **same `seq`** -> `70006` under `.reject`, or no-op `Transition{ applied: false, duplicate: true }` (0 effects, no revision increment) under `.ignore_idempotent`.
-   5. `SequencePolicy` check against `cur_last_seq` (`70005`).
-   6. Checked `cur_rev.next()` overflow (`70011`).
+   5. Checked `cur_rev.next()` overflow (`70011`).
+   6. `SequencePolicy` check against `cur_last_seq` (`70005`).
    7. Dedup capacity check (`70008` under `.reject_when_full`, BEFORE calling reducer).
    8. Stage `EffectCollector`, invoke `reducer`, verify `invariant` (`70009`), commit atomically.
 2. **Owned `Snapshot[S]` Checkpoint & `restore` Replacement:** `Machine.snapshot()`

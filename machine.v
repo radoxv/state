@@ -81,16 +81,80 @@ pub fn (mut t Transition[S]) destroy() {
 	t.effects = []Effect{}
 }
 
+struct TransitionFns[S, E] {
+	reducer   ReducerFn[S, E] = unsafe { nil }
+	invariant InvariantFn[S]  = unsafe { nil }
+}
+
+struct EventBox[E] {
+	ev Event[E]
+}
+
+struct StateBox[S] {
+	st S
+}
+
 // transition evaluates a single pure deterministic transition without mutating current.
 pub fn transition[S, E](current S, rev Revision, event Event[E], cfg TransitionConfig, reducer ReducerFn[S, E], invariant InvariantFn[S], user_data voidptr) !Transition[S] {
 	cfg.validate()!
-	_ = current
-	_ = rev
-	_ = event
-	_ = reducer
-	_ = invariant
-	_ = user_data
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if reducer == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'reducer must not be nil')
+	}
+	if cfg.invariant_policy == .required && invariant == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invariant must not be nil when required')
+	}
+	event.meta.validate(cfg.max_id_bytes)!
+	if event.meta.schema_version != cfg.schema_version {
+		return errors.new_literal(err_schema_mismatch, .conflict, 'event schema_version mismatch')
+	}
+	next_rev := rev.next()!
+	cur_box := &StateBox[S]{
+		st: current
+	}
+	defer {
+		unsafe {
+			free(cur_box)
+		}
+	}
+	ev_box := &EventBox[E]{
+		ev: event
+	}
+	defer {
+		unsafe {
+			free(ev_box)
+		}
+	}
+	fns := TransitionFns[S, E]{
+		reducer:   reducer
+		invariant: invariant
+	}
+	mut col := EffectCollector{
+		max_effects:       cfg.max_effects_per_transition
+		max_id_bytes:      cfg.max_id_bytes
+		max_payload_bytes: cfg.max_effect_payload_bytes
+		origin_rev:        next_rev.val
+		initialized:       true
+		items:             []Effect{cap: cfg.max_effects_per_transition}
+	}
+	next_state := fns.reducer(&cur_box.st, &ev_box.ev, mut col, user_data) or {
+		col.destroy()
+		return err
+	}
+	if cfg.invariant_policy == .required {
+		fns.invariant(&next_state, user_data) or {
+			errors.destroy_error(err)
+			col.destroy()
+			return errors.new_literal(err_invariant_violated, .conflict, 'invariant violated')
+		}
+	}
+	return Transition[S]{
+		prev_revision: rev
+		next_revision: next_rev
+		applied:       true
+		duplicate:     false
+		state:         next_state
+		effects:       col.items
+	}
 }
 
 // Snapshot[S] is an owned, versioned, revision-aligned state checkpoint carrying
@@ -180,6 +244,13 @@ pub fn (mut s Snapshot[S]) destroy() {
 	if !s.valid_flag {
 		return
 	}
+	for i in 0 .. s.dedup_ids.len {
+		unsafe {
+			if s.dedup_ids[i].len > 0 {
+				s.dedup_ids[i].free()
+			}
+		}
+	}
 	unsafe {
 		if s.dedup_ids.cap > 0 {
 			s.dedup_ids.free()
@@ -266,11 +337,31 @@ mut:
 // new_machine constructs a validated Machine[S, E] and checks initial invariant if required.
 pub fn new_machine[S, E](initial S, cfg MachineConfig, reducer ReducerFn[S, E], invariant InvariantFn[S], user_data voidptr) !Machine[S, E] {
 	cfg.validate()!
-	_ = initial
-	_ = reducer
-	_ = invariant
-	_ = user_data
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if reducer == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'reducer must not be nil')
+	}
+	if cfg.invariant_policy == .required && invariant == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invariant must not be nil when required')
+	}
+	mut m := Machine[S, E]{
+		cfg:         cfg
+		reducer:     reducer
+		invariant:   invariant
+		user_data:   user_data
+		initialized: true
+		cur_state:   initial
+		cur_rev:     new_revision(0)
+		dedup_ids:   []string{cap: cfg.max_dedup_ids}
+		dedup_seqs:  []u64{cap: cfg.max_dedup_ids}
+	}
+	if cfg.invariant_policy == .required {
+		m.invariant(&m.cur_state, user_data) or {
+			errors.destroy_error(err)
+			m.destroy()
+			return errors.new_literal(err_invariant_violated, .conflict, 'initial state invariant violated')
+		}
+	}
+	return m
 }
 
 // is_initialized reports whether m was constructed by new_machine and not destroyed.
@@ -319,6 +410,11 @@ pub fn (m &Machine[S, E]) has_seen_event(event_id string) bool {
 	if !m.initialized || event_id == '' {
 		return false
 	}
+	for i in 0 .. m.dedup_ids.len {
+		if m.dedup_ids[i] == event_id {
+			return true
+		}
+	}
 	return false
 }
 
@@ -327,8 +423,105 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
-	_ = event
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	event.meta.validate(m.cfg.max_id_bytes)!
+	if event.meta.schema_version != m.cfg.schema_version {
+		return errors.new_literal(err_schema_mismatch, .conflict, 'event schema_version mismatch')
+	}
+	mut dup_idx := -1
+	for i in 0 .. m.dedup_ids.len {
+		if m.dedup_ids[i] == event.meta.event_id {
+			dup_idx = i
+			break
+		}
+	}
+	if dup_idx >= 0 {
+		if m.dedup_seqs[dup_idx] != event.meta.seq {
+			return errors.new_literal(err_duplicate_event, .conflict, 'duplicate event_id with different seq')
+		}
+		if m.cfg.duplicate_policy == .reject {
+			return errors.new_literal(err_duplicate_event, .conflict, 'duplicate event rejected')
+		}
+		m.ignored_count++
+		return Transition[S]{
+			prev_revision: m.cur_rev
+			next_revision: m.cur_rev
+			applied:       false
+			duplicate:     true
+			state:         m.cur_state
+			effects:       []Effect{}
+		}
+	}
+	next_rev := m.cur_rev.next()!
+	if m.cfg.sequence_policy == .strict_contiguous {
+		if m.cur_last_seq == max_u64 || event.meta.seq != m.cur_last_seq + 1 {
+			return errors.new_literal(err_sequence_gap, .conflict, 'event sequence gap')
+		}
+	} else {
+		if event.meta.seq <= m.cur_last_seq {
+			return errors.new_literal(err_sequence_gap, .conflict, 'event sequence not monotonic')
+		}
+	}
+	if m.dedup_ids.len >= m.cfg.max_dedup_ids && m.cfg.dedup_capacity_policy == .reject_when_full {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'dedup table full')
+	}
+	mut col := EffectCollector{
+		max_effects:       m.cfg.max_effects_per_transition
+		max_id_bytes:      m.cfg.max_id_bytes
+		max_payload_bytes: m.cfg.max_effect_payload_bytes
+		origin_rev:        next_rev.val
+		initialized:       true
+		items:             []Effect{cap: m.cfg.max_effects_per_transition}
+	}
+	ev_box := &EventBox[E]{
+		ev: event
+	}
+	defer {
+		unsafe {
+			free(ev_box)
+		}
+	}
+	next_state := m.reducer(&m.cur_state, &ev_box.ev, mut col, m.user_data) or {
+		col.destroy()
+		return err
+	}
+	if m.cfg.invariant_policy == .required {
+		m.invariant(&next_state, m.user_data) or {
+			errors.destroy_error(err)
+			col.destroy()
+			return errors.new_literal(err_invariant_violated, .conflict, 'invariant violated')
+		}
+	}
+	if m.dedup_ids.len >= m.cfg.max_dedup_ids {
+		unsafe {
+			if m.dedup_ids[0].len > 0 {
+				m.dedup_ids[0].free()
+			}
+		}
+		for i := 0; i + 1 < m.dedup_ids.len; i++ {
+			m.dedup_ids[i] = m.dedup_ids[i + 1]
+			m.dedup_seqs[i] = m.dedup_seqs[i + 1]
+		}
+		m.dedup_ids[m.dedup_ids.len - 1] = clone_string_copy(event.meta.event_id)
+		m.dedup_seqs[m.dedup_seqs.len - 1] = event.meta.seq
+		m.dedup_evictions++
+	} else {
+		m.dedup_ids << clone_string_copy(event.meta.event_id)
+		m.dedup_seqs << event.meta.seq
+	}
+	prev_rev := m.cur_rev
+	m.cur_state = next_state
+	m.cur_rev = next_rev
+	m.cur_last_seq = event.meta.seq
+	m.applied_count++
+	m.effects_count += u64(col.items.len)
+	return Transition[S]{
+		prev_revision: prev_rev
+		next_revision: next_rev
+		applied:       true
+		duplicate:     false
+		state:         next_state
+		effects:       col.items
+	}
 }
 
 // prune_dedup_before removes retained dedup entries with seq < seq_floor and returns the count pruned.
@@ -336,8 +529,29 @@ pub fn (mut m Machine[S, E]) prune_dedup_before(seq_floor u64) !int {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
-	_ = seq_floor
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	mut write_idx := 0
+	mut removed := 0
+	for i in 0 .. m.dedup_ids.len {
+		if m.dedup_seqs[i] < seq_floor {
+			unsafe {
+				if m.dedup_ids[i].len > 0 {
+					m.dedup_ids[i].free()
+				}
+			}
+			removed++
+		} else {
+			if write_idx != i {
+				m.dedup_ids[write_idx] = m.dedup_ids[i]
+				m.dedup_seqs[write_idx] = m.dedup_seqs[i]
+			}
+			write_idx++
+		}
+	}
+	if removed > 0 {
+		m.dedup_ids.trim(write_idx)
+		m.dedup_seqs.trim(write_idx)
+	}
+	return removed
 }
 
 // snapshot captures an owned Snapshot[S] aligned to m's current state, revision, and ordered dedup window.
@@ -356,8 +570,58 @@ pub fn (mut m Machine[S, E]) restore(snap &Snapshot[S]) ! {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
-	_ = snap
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if !snap.is_valid() {
+		return errors.new_literal(err_snapshot_invalid, .invalid_input, 'invalid snapshot')
+	}
+	if snap.schema_version() != m.cfg.schema_version {
+		return errors.new_literal(err_schema_mismatch, .conflict, 'snapshot schema_version mismatch')
+	}
+	if snap.dedup_ids.len != snap.dedup_seqs.len {
+		return errors.new_literal(err_snapshot_invalid, .invalid_input, 'snapshot dedup_ids and dedup_seqs length mismatch')
+	}
+	if snap.dedup_len() > m.cfg.max_dedup_ids {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'snapshot dedup window exceeds max_dedup_ids')
+	}
+	for i in 0 .. snap.dedup_ids.len {
+		if snap.dedup_ids[i] == '' {
+			return errors.new_literal(err_snapshot_invalid, .invalid_input, 'snapshot dedup_id must not be empty')
+		}
+		if snap.dedup_ids[i].len > m.cfg.max_id_bytes {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'snapshot dedup_id exceeds max_id_bytes')
+		}
+	}
+	if m.cfg.invariant_policy == .required {
+		m.invariant(&snap.val, m.user_data) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invariant_violated, .conflict, 'snapshot state invariant violated')
+		}
+	}
+	mut new_ids := []string{cap: m.cfg.max_dedup_ids}
+	mut new_seqs := []u64{cap: m.cfg.max_dedup_ids}
+	for i in 0 .. snap.dedup_ids.len {
+		new_ids << clone_string_copy(snap.dedup_ids[i])
+		new_seqs << snap.dedup_seqs[i]
+	}
+	for i in 0 .. m.dedup_ids.len {
+		unsafe {
+			if m.dedup_ids[i].len > 0 {
+				m.dedup_ids[i].free()
+			}
+		}
+	}
+	unsafe {
+		if m.dedup_ids.cap > 0 {
+			m.dedup_ids.free()
+		}
+		if m.dedup_seqs.cap > 0 {
+			m.dedup_seqs.free()
+		}
+	}
+	m.dedup_ids = new_ids
+	m.dedup_seqs = new_seqs
+	m.cur_state = snap.val
+	m.cur_rev = snap.rev
+	m.cur_last_seq = snap.last_event_seq
 }
 
 // replay folds events atomically onto m, rolling back completely if any event fails.
@@ -365,14 +629,58 @@ pub fn (mut m Machine[S, E]) replay(events []Event[E]) !ReplayResult[S] {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
-	_ = events
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	mut snap := m.snapshot()!
+	defer {
+		snap.destroy()
+	}
+	mut scratch := new_machine[S, E](m.cur_state, m.cfg, m.reducer, m.invariant, m.user_data)!
+	defer {
+		scratch.destroy()
+	}
+	scratch.restore(&snap)!
+	mut applied := u64(0)
+	mut ignored := u64(0)
+	mut emitted := u64(0)
+	for i in 0 .. events.len {
+		mut tr := scratch.step(events[i])!
+		if tr.applied {
+			applied++
+			emitted += u64(tr.effect_count())
+		} else if tr.duplicate {
+			ignored++
+		}
+		tr.destroy()
+	}
+	mut final_snap := scratch.snapshot()!
+	defer {
+		final_snap.destroy()
+	}
+	m.restore(&final_snap)!
+	m.applied_count += applied
+	m.ignored_count += ignored
+	m.effects_count += emitted
+	m.dedup_evictions += scratch.dedup_evictions
+	return ReplayResult[S]{
+		state:           m.cur_state
+		revision:        m.cur_rev
+		last_seq:        m.cur_last_seq
+		applied_events:  applied
+		ignored_events:  ignored
+		emitted_effects: emitted
+	}
 }
 
 // destroy frees owned dedup strings and buffers idempotently under -gc none.
 pub fn (mut m Machine[S, E]) destroy() {
 	if !m.initialized {
 		return
+	}
+	for i in 0 .. m.dedup_ids.len {
+		unsafe {
+			if m.dedup_ids[i].len > 0 {
+				m.dedup_ids[i].free()
+			}
+		}
 	}
 	unsafe {
 		if m.dedup_ids.cap > 0 {
@@ -390,10 +698,19 @@ pub fn (mut m Machine[S, E]) destroy() {
 // replay performs a pure deterministic fold from base Snapshot[S] over events.
 pub fn replay[S, E](base &Snapshot[S], events []Event[E], cfg MachineConfig, reducer ReducerFn[S, E], invariant InvariantFn[S], user_data voidptr) !ReplayResult[S] {
 	cfg.validate()!
-	_ = base
-	_ = events
-	_ = reducer
-	_ = invariant
-	_ = user_data
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if !base.is_valid() {
+		return errors.new_literal(err_snapshot_invalid, .invalid_input, 'invalid base snapshot')
+	}
+	if base.schema_version() != cfg.schema_version {
+		return errors.new_literal(err_schema_mismatch, .conflict, 'snapshot schema_version mismatch')
+	}
+	if base.dedup_len() > cfg.max_dedup_ids {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'snapshot dedup window exceeds max_dedup_ids')
+	}
+	mut m := new_machine[S, E](base.val, cfg, reducer, invariant, user_data)!
+	defer {
+		m.destroy()
+	}
+	m.restore(base)!
+	return m.replay(events)
 }

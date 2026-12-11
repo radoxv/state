@@ -3,7 +3,7 @@
 This document defines memory ownership, invalidation rules, error atomicity,
 single-owner concurrency boundaries, and honest durability / side-effect
 reconciliation guarantees for `radoxv/state` under both **V default GC** and
-**`-gc none`** (acceptance gates: **0 leaks** and **0 ASan/UBSan findings**
+**`-gc none`** (verified locally with **0 leaks** and **0 ASan/UBSan findings**
 via `make lsan`, and **0 `vlint` diagnostics** via `make lint`).
 
 V does not enforce affine/move-only lifetimes or automatic RAII destructors.

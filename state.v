@@ -267,8 +267,47 @@ pub fn (mut c EffectCollector) emit(spec EffectSpec) !u64 {
 	if !c.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized effect collector')
 	}
-	_ = spec
-	return errors.new_literal(70099, .unsupported, 'not implemented')
+	if spec.kind == .unset || spec.target == '' || spec.target.len > c.max_id_bytes
+		|| spec.idempotency_key == '' || spec.idempotency_key.len > c.max_id_bytes
+		|| (spec.delay_ns != 0 && spec.kind != .schedule_timer) {
+		return errors.new_literal(err_invalid_effect, .invalid_input, 'invalid effect spec')
+	}
+	for i in 0 .. c.items.len {
+		if c.items[i].idem_key == spec.idempotency_key {
+			return errors.new_literal(err_invalid_effect, .invalid_input, 'duplicate effect idempotency_key')
+		}
+	}
+	if spec.payload.len > c.max_payload_bytes || c.items.len >= c.max_effects {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'effect limit exceeded')
+	}
+	next_id := memory.checked_add_u64(c.next_effect_id, 1) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'effect id overflow')
+	}
+	c.next_effect_id = next_id
+	c.items << Effect{
+		id:         next_id
+		origin_rev: c.origin_rev
+		kind_val:   spec.kind
+		delay:      spec.delay_ns
+		valid:      true
+		target_str: clone_string_copy(spec.target)
+		idem_key:   clone_string_copy(spec.idempotency_key)
+		data:       clone_u8_slice(spec.payload)
+	}
+	return next_id
+}
+
+fn (mut c EffectCollector) destroy() {
+	for i in 0 .. c.items.len {
+		c.items[i].destroy()
+	}
+	unsafe {
+		if c.items.cap > 0 {
+			c.items.free()
+		}
+	}
+	c = EffectCollector{}
 }
 
 // len returns the number of currently staged effects.

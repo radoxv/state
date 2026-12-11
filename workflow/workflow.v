@@ -8,6 +8,7 @@ import base.context as bctx
 import base.errors
 import base.resources
 import memory
+import os
 import state
 import storage.journal
 import storage.pages
@@ -362,6 +363,8 @@ pub struct Run {
 	initialized       bool
 mut:
 	closed               bool
+	had_comp_started     bool
+	had_run_failed       bool
 	run_id_str           string
 	workflow_name_str    string
 	status_val           RunStatus
@@ -369,37 +372,829 @@ mut:
 	last_observed_now_ns u64
 	output_bytes         []u8
 	last_checkpoint_seq  u64
+	next_timer_seq       u64 = 1
+	next_comp_seq        u64 = 1
+	steps                []StepEntry
+	timers               []TimerEntry
+	compensations        []CompEntry
 	j                    journal.Journal
 	receipts             state.ReceiptLedger
+}
+
+fn (r &Run) as_config() RunConfig {
+	return RunConfig{
+		run_id:            r.run_id_str
+		workflow_name:     r.workflow_name_str
+		schema_version:    r.schema_ver
+		clock_epoch:       r.clock_epoch_val
+		uncertain_policy:  r.uncertain_policy
+		clock:             r.clock
+		journal:           r.journal_cfg
+		max_steps:         r.max_steps
+		max_timers:        r.max_timers
+		max_compensations: r.max_compensations
+		max_id_bytes:      r.max_id_bytes
+		max_payload_bytes: r.max_payload_bytes
+	}
+}
+
+fn map_journal_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == journal.err_corrupt_record || code == journal.err_snapshot_misaligned {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'corrupt workflow journal')
+	}
+	if code == journal.err_limit_exceeded || code == journal.err_buffer_too_small {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'workflow journal limit exceeded')
+	}
+	if code == journal.err_invalid_config {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid workflow journal config')
+	}
+	if code == journal.err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'workflow journal canceled')
+	}
+	if code == journal.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'workflow journal deadline exceeded')
+	}
+	if code == journal.err_invalid_context {
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid workflow context')
+	}
+	return errors.new_literal(err_io_failed, .unavailable, 'workflow journal I/O failed')
+}
+
+fn map_receipt_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == state.err_limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'receipt ledger limit exceeded')
+	}
+	if code == state.err_overflow {
+		return errors.new_literal(err_overflow, .invalid_input, 'receipt attempt overflow')
+	}
+	return errors.new_literal(err_invalid_state, .conflict, 'inconsistent step receipt state')
+}
+
+fn check_wf_ctx(ctx &bctx.Context) ! {
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_context, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'workflow operation canceled')
+		}
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'workflow deadline exceeded')
+		}
+		return errors.new_literal(err_invalid_context, .invalid_input, 'invalid context')
+	}
+}
+
+fn (mut r Run) append_wf_record(rec WfRecord) !journal.RecordMeta {
+	mut buf := []u8{len: int(r.journal_cfg.max_record_bytes)}
+	defer {
+		unsafe {
+			if buf.cap > 0 {
+				buf.free()
+			}
+		}
+	}
+	n := encode_wfj1_into(mut buf, r.as_config(), rec)!
+	return r.j.append(buf[..n]) or { return map_journal_err(err) }
+}
+
+fn (mut r Run) rebuild_receipts() ! {
+	r.receipts.destroy()
+	mut ledger := state.new_receipt_ledger(state.ReceiptLedgerConfig{
+		max_entries:       r.max_steps
+		max_id_bytes:      r.max_id_bytes
+		max_payload_bytes: r.max_payload_bytes
+		capacity_policy:   .reject_when_full
+	}) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize receipt ledger')
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			ledger.destroy()
+		}
+	}
+	for i in 0 .. r.steps.len {
+		st := &r.steps[i]
+		_ = ledger.record(state.ReceiptSpec{
+			idempotency_key: st.idempotency_key
+			effect_id:       st.effect_id
+			attempt:         st.attempt
+			status:          st.status
+			error_code:      st.error_code
+			result_payload:  st.result_payload
+		}) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_corrupt_history, .corrupt, 'inconsistent step receipt state')
+		}
+	}
+	ok = true
+	r.receipts = ledger
+}
+
+fn new_empty_run(cfg RunConfig, j journal.Journal) !Run {
+	mut ledger := state.new_receipt_ledger(state.ReceiptLedgerConfig{
+		max_entries:       cfg.max_steps
+		max_id_bytes:      cfg.max_id_bytes
+		max_payload_bytes: cfg.max_payload_bytes
+		capacity_policy:   .reject_when_full
+	}) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize receipt ledger')
+	}
+	return Run{
+		schema_ver:        cfg.schema_version
+		clock_domain_id:   cfg.clock.domain_id()
+		clock_epoch_val:   cfg.clock_epoch
+		uncertain_policy:  cfg.uncertain_policy
+		clock:             cfg.clock
+		journal_cfg:       cfg.journal
+		max_steps:         cfg.max_steps
+		max_timers:        cfg.max_timers
+		max_compensations: cfg.max_compensations
+		max_id_bytes:      cfg.max_id_bytes
+		max_payload_bytes: cfg.max_payload_bytes
+		initialized:       true
+		run_id_str:        cfg.run_id.clone()
+		workflow_name_str: cfg.workflow_name.clone()
+		status_val:        .running
+		next_timer_seq:    1
+		next_comp_seq:     1
+		steps:             []StepEntry{cap: cfg.max_steps}
+		timers:            []TimerEntry{cap: cfg.max_timers}
+		compensations:     []CompEntry{cap: cfg.max_compensations}
+		j:                 j
+		receipts:          ledger
+	}
 }
 
 // start_memory creates a fresh memory-backed durable workflow Run.
 pub fn start_memory(cfg RunConfig) !Run {
 	cfg.validate()!
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	mut j := journal.open_memory(cfg.journal) or { return map_journal_err(err) }
+	mut j_owned := true
+	defer {
+		if j_owned {
+			j.destroy()
+		}
+	}
+	mut r := new_empty_run(cfg, j)!
+	j_owned = false
+	mut ok := false
+	defer {
+		if !ok {
+			r.destroy()
+		}
+	}
+	now_ns := cfg.clock.now_ns()
+	r.last_observed_now_ns = now_ns
+	rec := WfRecord{
+		kind:            .run_started
+		run_id:          r.run_id_str
+		workflow_name:   r.workflow_name_str
+		schema_version:  r.schema_ver
+		clock_domain_id: r.clock_domain_id
+		clock_epoch:     r.clock_epoch_val
+		observed_now_ns: now_ns
+	}
+	_ = r.append_wf_record(rec)!
+	ok = true
+	return r
 }
 
 // start_file creates a fresh file-backed durable workflow Run at path.
 // Rejects an existing file at path with err_invalid_state without modifying it.
 pub fn start_file(path string, cfg RunConfig) !Run {
 	cfg.validate()!
-	_ = path
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	if path == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'workflow file path must not be empty')
+	}
+	if os.exists(path) {
+		return errors.new_literal(err_invalid_state, .conflict, 'workflow file already exists')
+	}
+	mut j := journal.open_file(path, cfg.journal) or { return map_journal_err(err) }
+	mut ok := false
+	defer {
+		if !ok {
+			os.rm(path) or { errors.destroy_error(err) }
+		}
+	}
+	mut j_owned := true
+	defer {
+		if j_owned {
+			j.destroy()
+		}
+	}
+	mut r := new_empty_run(cfg, j)!
+	j_owned = false
+	defer {
+		if !ok {
+			r.destroy()
+		}
+	}
+	now_ns := cfg.clock.now_ns()
+	r.last_observed_now_ns = now_ns
+	rec := WfRecord{
+		kind:            .run_started
+		run_id:          r.run_id_str
+		workflow_name:   r.workflow_name_str
+		schema_version:  r.schema_ver
+		clock_domain_id: r.clock_domain_id
+		clock_epoch:     r.clock_epoch_val
+		observed_now_ns: now_ns
+	}
+	_ = r.append_wf_record(rec)!
+	ok = true
+	return r
+}
+
+fn (r &Run) find_step_idx(key string) int {
+	for i in 0 .. r.steps.len {
+		if r.steps[i].idempotency_key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (r &Run) find_timer_idx(timer_id string) int {
+	for i in 0 .. r.timers.len {
+		if r.timers[i].timer_id == timer_id {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (r &Run) find_comp_idx(key string) int {
+	for i in 0 .. r.compensations.len {
+		if r.compensations[i].idempotency_key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (r &Run) has_uncertain_items() bool {
+	for i in 0 .. r.steps.len {
+		if r.steps[i].status == .uncertain {
+			return true
+		}
+	}
+	for i in 0 .. r.compensations.len {
+		if r.compensations[i].status == .uncertain {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut r Run) resolve_reconciliation_status() {
+	if r.status_val != .awaiting_reconciliation || r.has_uncertain_items() {
+		return
+	}
+	mut comp_started := r.had_comp_started
+	if !comp_started {
+		for i in 0 .. r.compensations.len {
+			c := &r.compensations[i]
+			if c.attempts > 0 || c.status in [.in_flight, .completed, .failed, .uncertain] {
+				comp_started = true
+				break
+			}
+		}
+	}
+	if comp_started {
+		r.status_val = .compensating
+	} else if r.had_run_failed {
+		r.status_val = .failed
+	} else {
+		r.status_val = .running
+	}
+}
+
+struct ReplayIdentity {
+mut:
+	saw_start bool
+	run_id    string
+	wf_name   string
+	schema    u32
+	dom       u64
+	epoch     u64
+}
+
+fn (mut id ReplayIdentity) destroy() {
+	unsafe {
+		if id.run_id != '' {
+			id.run_id.free()
+		}
+		if id.wf_name != '' {
+			id.wf_name.free()
+		}
+	}
+	id = ReplayIdentity{}
+}
+
+fn (mut r Run) apply_replayed_record(rec WfRecord, mut id ReplayIdentity) ! {
+	if rec.observed_now_ns < r.last_observed_now_ns {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'regressed observed_now_ns in journal')
+	}
+	r.last_observed_now_ns = rec.observed_now_ns
+	match rec.kind {
+		.run_started {
+			if id.saw_start {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate run_started record')
+			}
+			id.saw_start = true
+			unsafe {
+				if id.run_id != '' {
+					id.run_id.free()
+				}
+				if id.wf_name != '' {
+					id.wf_name.free()
+				}
+			}
+			id.run_id = rec.run_id.clone()
+			id.wf_name = rec.workflow_name.clone()
+			id.schema = rec.schema_version
+			id.dom = rec.clock_domain_id
+			id.epoch = rec.clock_epoch
+			r.status_val = .running
+		}
+		.step_dispatched {
+			idx := r.find_step_idx(rec.idempotency_key)
+			if idx >= 0 {
+				if r.steps[idx].step_name != rec.step_name
+					|| r.steps[idx].idempotency != rec.idempotency
+					|| r.steps[idx].effect_id != rec.effect_id
+					|| !bytes_equal_wf(r.steps[idx].input, rec.input) {
+					return errors.new_literal(err_corrupt_history, .corrupt, 'corrupt step dispatch mismatch')
+				}
+				r.steps[idx].attempt = rec.attempt
+				r.steps[idx].status = .pending
+			} else {
+				if r.steps.len >= r.max_steps {
+					return errors.new_literal(err_corrupt_history, .corrupt, 'step count exceeds max_steps')
+				}
+				r.steps << StepEntry{
+					step_name:       rec.step_name.clone()
+					idempotency_key: rec.idempotency_key.clone()
+					idempotency:     rec.idempotency
+					effect_id:       rec.effect_id
+					input:           clone_bytes_wf(rec.input)
+					attempt:         rec.attempt
+					status:          .pending
+				}
+			}
+		}
+		.step_completed {
+			idx := r.find_step_idx(rec.idempotency_key)
+			if idx < 0 || r.steps[idx].status != .pending || rec.attempt != r.steps[idx].attempt {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_completed transition')
+			}
+			unsafe {
+				if r.steps[idx].result_payload.cap > 0 {
+					r.steps[idx].result_payload.free()
+				}
+			}
+			r.steps[idx].attempt = rec.attempt
+			r.steps[idx].status = .succeeded
+			r.steps[idx].error_code = 0
+			r.steps[idx].result_payload = clone_bytes_wf(rec.result_payload)
+		}
+		.step_failed_retryable {
+			idx := r.find_step_idx(rec.idempotency_key)
+			if idx < 0 || r.steps[idx].status != .pending || rec.attempt != r.steps[idx].attempt {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_failed_retryable transition')
+			}
+			r.steps[idx].attempt = rec.attempt
+			r.steps[idx].status = .failed_retryable
+			r.steps[idx].error_code = int(rec.error_code)
+			r.steps[idx].rng_state = rec.rng_state
+			r.steps[idx].has_rng_state = true
+			r.steps[idx].next_retry_at_ns = rec.next_retry_at_ns
+		}
+		.step_failed_permanent {
+			idx := r.find_step_idx(rec.idempotency_key)
+			if idx < 0 || r.steps[idx].status != .pending || rec.attempt != r.steps[idx].attempt {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_failed_permanent transition')
+			}
+			r.steps[idx].attempt = rec.attempt
+			r.steps[idx].status = .failed_permanent
+			r.steps[idx].error_code = int(rec.error_code)
+		}
+		.step_reconciled {
+			idx := r.find_step_idx(rec.idempotency_key)
+			if idx < 0 || r.steps[idx].status !in [.pending, .uncertain] {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_reconciled transition')
+			}
+			unsafe {
+				if r.steps[idx].result_payload.cap > 0 {
+					r.steps[idx].result_payload.free()
+				}
+			}
+			r.steps[idx].attempt = rec.attempt
+			r.steps[idx].status = rec.resolved_status
+			r.steps[idx].error_code = int(rec.error_code)
+			r.steps[idx].result_payload = clone_bytes_wf(rec.result_payload)
+		}
+		.timer_scheduled {
+			idx := r.find_timer_idx(rec.timer_id)
+			if idx >= 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate timer_scheduled')
+			}
+			if r.timers.len >= r.max_timers {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'timer count exceeds max_timers')
+			}
+			r.timers << TimerEntry{
+				timer_id:   rec.timer_id.clone()
+				timer_seq:  rec.timer_seq
+				delay_ns:   rec.delay_ns
+				fire_at_ns: rec.fire_at_ns
+				status:     .pending
+			}
+			if rec.timer_seq >= r.next_timer_seq {
+				r.next_timer_seq = rec.timer_seq + 1
+			}
+		}
+		.timer_fired {
+			idx := r.find_timer_idx(rec.timer_id)
+			if idx < 0 || r.timers[idx].status != .pending {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid timer_fired transition')
+			}
+			r.timers[idx].status = .fired
+		}
+		.timer_canceled {
+			idx := r.find_timer_idx(rec.timer_id)
+			if idx < 0 || r.timers[idx].status != .pending {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid timer_canceled transition')
+			}
+			r.timers[idx].status = .canceled
+		}
+		.comp_registered {
+			idx := r.find_comp_idx(rec.idempotency_key)
+			if idx >= 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate comp_registered')
+			}
+			if r.compensations.len >= r.max_compensations {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'comp count exceeds max_compensations')
+			}
+			r.compensations << CompEntry{
+				comp_seq:        rec.comp_seq
+				idempotency_key: rec.idempotency_key.clone()
+				idempotency:     rec.idempotency
+				target:          rec.target.clone()
+				payload:         clone_bytes_wf(rec.payload)
+				status:          .registered
+			}
+			if rec.comp_seq >= r.next_comp_seq {
+				r.next_comp_seq = rec.comp_seq + 1
+			}
+		}
+		.comp_dispatched {
+			idx := r.find_comp_idx(rec.idempotency_key)
+			if idx < 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'comp_dispatched without registration')
+			}
+			r.compensations[idx].attempts = rec.attempt
+			r.compensations[idx].status = .in_flight
+			r.had_comp_started = true
+			if r.status_val == .running || r.status_val == .failed {
+				r.status_val = .compensating
+			}
+		}
+		.comp_completed {
+			idx := r.find_comp_idx(rec.idempotency_key)
+			if idx < 0 || r.compensations[idx].status != .in_flight {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_completed transition')
+			}
+			r.compensations[idx].attempts = rec.attempt
+			r.compensations[idx].status = .completed
+			r.compensations[idx].error_code = 0
+		}
+		.comp_failed {
+			idx := r.find_comp_idx(rec.idempotency_key)
+			if idx < 0 || r.compensations[idx].status != .in_flight {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_failed transition')
+			}
+			r.compensations[idx].attempts = rec.attempt
+			r.compensations[idx].status = .failed
+			r.compensations[idx].error_code = int(rec.error_code)
+			r.had_comp_started = true
+			if r.status_val == .running || r.status_val == .failed {
+				r.status_val = .compensating
+			}
+		}
+		.comp_reconciled {
+			idx := r.find_comp_idx(rec.idempotency_key)
+			if idx < 0 || r.compensations[idx].status !in [.in_flight, .uncertain] {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_reconciled transition')
+			}
+			r.compensations[idx].error_code = int(rec.error_code)
+			if rec.resolved_status == .succeeded {
+				r.compensations[idx].status = .completed
+			} else if rec.resolved_status == .failed_permanent {
+				r.compensations[idx].status = .failed
+			} else {
+				r.compensations[idx].status = .registered
+			}
+		}
+		.run_completed {
+			unsafe {
+				if r.output_bytes.cap > 0 {
+					r.output_bytes.free()
+				}
+			}
+			r.output_bytes = clone_bytes_wf(rec.output)
+			r.status_val = .completed
+		}
+		.run_failed {
+			r.run_error_code = int(rec.error_code)
+			r.had_run_failed = true
+			r.status_val = .failed
+		}
+		.run_canceled {
+			r.status_val = .canceled
+		}
+		.run_compensated {
+			r.status_val = .compensated
+		}
+		.unset {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'unset record kind in journal')
+		}
+	}
+}
+
+fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
+	mut id := ReplayIdentity{}
+	defer {
+		id.destroy()
+	}
+
+	mut from_seq := u64(1)
+	if mut snap := r.j.latest_snapshot() {
+		mut wsnap := decode_wfs1(snap.payload_view(), cfg) or {
+			snap.destroy()
+			return err
+		}
+		snap_seq := snap.at_seq()
+		snap.destroy()
+		id.saw_start = true
+		id.run_id = wsnap.run_id.clone()
+		id.wf_name = wsnap.workflow_name.clone()
+		id.schema = wsnap.schema_version
+		id.dom = wsnap.clock_domain_id
+		id.epoch = wsnap.clock_epoch
+		r.last_observed_now_ns = wsnap.last_observed_now_ns
+		r.status_val = wsnap.status
+		if wsnap.status == .failed {
+			r.had_run_failed = true
+		} else if wsnap.status == .compensating {
+			r.had_comp_started = true
+		}
+		r.next_timer_seq = wsnap.next_timer_seq
+		r.next_comp_seq = wsnap.next_comp_seq
+		r.run_error_code = int(wsnap.run_error_code)
+		r.output_bytes = clone_bytes_wf(wsnap.output)
+		r.last_checkpoint_seq = snap_seq
+		for i in 0 .. wsnap.steps.len {
+			r.steps << wsnap.steps[i]
+		}
+		for i in 0 .. wsnap.timers.len {
+			r.timers << wsnap.timers[i]
+		}
+		for i in 0 .. wsnap.compensations.len {
+			r.compensations << wsnap.compensations[i]
+		}
+		unsafe {
+			if wsnap.steps.cap > 0 {
+				wsnap.steps.free()
+			}
+			if wsnap.timers.cap > 0 {
+				wsnap.timers.free()
+			}
+			if wsnap.compensations.cap > 0 {
+				wsnap.compensations.free()
+			}
+		}
+		wsnap.steps = []StepEntry{}
+		wsnap.timers = []TimerEntry{}
+		wsnap.compensations = []CompEntry{}
+		wsnap.destroy()
+		from_seq = snap_seq + 1
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code != journal.err_out_of_bounds {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'corrupt workflow snapshot')
+		}
+	}
+
+	mut ctx := bctx.background()
+	mut cur := r.j.replay_from(from_seq) or { return map_journal_err(err) }
+	defer {
+		cur.destroy()
+	}
+	for {
+		mut jrec, has_more := cur.next(&ctx, mut r.j) or { return map_journal_err(err) }
+		if !has_more {
+			jrec.destroy()
+			break
+		}
+		if jrec.kind() == .event {
+			mut wfrec := decode_wfj1(jrec.payload_view(), cfg) or {
+				jrec.destroy()
+				return err
+			}
+			jrec.destroy()
+			r.apply_replayed_record(wfrec, mut id) or {
+				wfrec.destroy()
+				return err
+			}
+			wfrec.destroy()
+		} else {
+			jrec.destroy()
+		}
+	}
+
+	if !id.saw_start {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'workflow journal missing run_started')
+	}
+	if id.run_id != cfg.run_id || id.wf_name != cfg.workflow_name || id.schema != cfg.schema_version {
+		return errors.new_literal(err_identity_mismatch, .conflict, 'workflow run identity mismatch')
+	}
+	if id.dom != cfg.clock.domain_id() || id.epoch != cfg.clock_epoch
+		|| cfg.clock.now_ns() < r.last_observed_now_ns {
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock domain, epoch, or monotonicity mismatch')
+	}
+
+	// Resolve unmatched dispatches at end of replay honestly.
+	for i in 0 .. r.steps.len {
+		if r.steps[i].status == .pending {
+			r.steps[i].status = .uncertain
+			if r.steps[i].idempotency == .non_idempotent || r.uncertain_policy == .mark_uncertain {
+				if r.status_val == .running {
+					r.status_val = .awaiting_reconciliation
+				}
+			}
+		}
+	}
+	for i in 0 .. r.compensations.len {
+		if r.compensations[i].status == .in_flight {
+			r.compensations[i].status = .uncertain
+			if r.compensations[i].idempotency == .non_idempotent
+				|| r.uncertain_policy == .mark_uncertain {
+				if r.status_val == .running || r.status_val == .compensating {
+					r.status_val = .awaiting_reconciliation
+				}
+			}
+		}
+	}
+	r.resolve_reconciliation_status()
+	r.rebuild_receipts()!
+}
+
+fn read_file_bounded(path string, max_bytes u64) ![]u8 {
+	mut f := os.open_file(path, 'rb') or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_io_failed, .unavailable, 'failed to open workflow file')
+	}
+	defer {
+		f.close()
+	}
+	mut chunk := []u8{len: 4096, cap: 4096}
+	defer {
+		unsafe {
+			if chunk.cap > 0 {
+				chunk.free()
+			}
+		}
+	}
+	init_cap := if max_bytes < 4096 { int(max_bytes) } else { 4096 }
+	mut out := []u8{cap: init_cap}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe {
+				if out.cap > 0 {
+					out.free()
+				}
+			}
+		}
+	}
+	for {
+		n := f.read(mut chunk) or {
+			if err is os.Eof {
+				errors.destroy_error(err)
+				break
+			}
+			errors.destroy_error(err)
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to read workflow file')
+		}
+		if n <= 0 {
+			break
+		}
+		new_len := u64(out.len) + u64(n)
+		if new_len > max_bytes {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'workflow file exceeds max_total_bytes')
+		}
+		if int(new_len) > out.cap {
+			mut next_cap := out.cap * 2
+			if next_cap < int(new_len) {
+				next_cap = int(new_len)
+			}
+			if u64(next_cap) > max_bytes {
+				next_cap = int(max_bytes)
+			}
+			mut grown := []u8{len: out.len, cap: next_cap}
+			for i in 0 .. out.len {
+				grown[i] = out[i]
+			}
+			unsafe {
+				if out.cap > 0 {
+					out.free()
+				}
+				out = grown
+			}
+		}
+		for i in 0 .. n {
+			out << chunk[i]
+		}
+	}
+	if out.len == 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'workflow file is empty')
+	}
+	ok = true
+	return out
 }
 
 // resume_memory_from_bytes reopens and replays a persisted workflow Run from raw journal bytes.
 pub fn resume_memory_from_bytes(raw []u8, cfg RunConfig) !Run {
 	cfg.validate()!
-	_ = raw
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	mut j := journal.open_memory_from_bytes(raw, cfg.journal) or { return map_journal_err(err) }
+	mut j_owned := true
+	defer {
+		if j_owned {
+			j.destroy()
+		}
+	}
+	mut r := new_empty_run(cfg, j)!
+	j_owned = false
+	mut ok := false
+	defer {
+		if !ok {
+			r.destroy()
+		}
+	}
+	replay_journal_into_run(mut r, cfg)!
+	ok = true
+	return r
 }
 
 // resume_file reopens and replays an existing file-backed workflow Run at path.
 // Verifies identity and clock compatibility before destructive tail recovery.
 pub fn resume_file(path string, cfg RunConfig) !Run {
 	cfg.validate()!
-	_ = path
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	if path == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'workflow file path must not be empty')
+	}
+	if !os.exists(path) {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'workflow file does not exist')
+	}
+	raw := read_file_bounded(path, cfg.journal.max_total_bytes)!
+	defer {
+		unsafe {
+			if raw.cap > 0 {
+				raw.free()
+			}
+		}
+	}
+	mut probe := resume_memory_from_bytes(raw, cfg)!
+	probe.destroy()
+	mut j := journal.open_file(path, cfg.journal) or { return map_journal_err(err) }
+	mut j_owned := true
+	defer {
+		if j_owned {
+			j.destroy()
+		}
+	}
+	mut r := new_empty_run(cfg, j)!
+	j_owned = false
+	mut ok := false
+	defer {
+		if !ok {
+			r.destroy()
+		}
+	}
+	replay_journal_into_run(mut r, cfg)!
+	ok = true
+	return r
 }
 
 // is_initialized reports whether r was constructed by start_* or resume_* and not destroyed.
@@ -463,8 +1258,39 @@ pub fn (r &Run) journal_size_bytes() u64 {
 
 // stats returns descriptive counters for r.
 pub fn (r &Run) stats() RunStats {
+	mut steps_succ := 0
+	mut steps_unc := 0
+	for i in 0 .. r.steps.len {
+		if r.steps[i].status == .succeeded {
+			steps_succ++
+		} else if r.steps[i].status == .uncertain {
+			steps_unc++
+		}
+	}
+	mut t_pend := 0
+	mut t_fired := 0
+	for i in 0 .. r.timers.len {
+		if r.timers[i].status == .pending {
+			t_pend++
+		} else if r.timers[i].status == .fired {
+			t_fired++
+		}
+	}
+	mut c_done := 0
+	for i in 0 .. r.compensations.len {
+		if r.compensations[i].status == .completed {
+			c_done++
+		}
+	}
 	return RunStats{
 		status:              r.status_val
+		steps_total:         r.steps.len
+		steps_succeeded:     steps_succ
+		steps_uncertain:     steps_unc
+		timers_pending:      t_pend
+		timers_fired:        t_fired
+		compensations_total: r.compensations.len
+		compensations_done:  c_done
 		journal_last_seq:    r.journal_last_seq()
 		journal_synced_seq:  r.journal_synced_seq()
 		last_checkpoint_seq: r.last_checkpoint_seq
@@ -487,8 +1313,7 @@ pub fn (r &Run) copy_journal_bytes_into(mut dst []u8) !int {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = dst
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	return r.j.copy_raw_bytes_into(mut dst) or { return map_journal_err(err) }
 }
 
 // set_journal_fault injects a deterministic storage.pages.FaultSpec into the backing journal.
@@ -499,8 +1324,7 @@ pub fn (mut r Run) set_journal_fault(spec pages.FaultSpec) ! {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = spec
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	r.j.set_fault(spec) or { return map_journal_err(err) }
 }
 
 // clear_journal_fault clears any active injected journal fault.
@@ -511,35 +1335,525 @@ pub fn (mut r Run) clear_journal_fault() {
 	r.j.clear_fault()
 }
 
-// execute_step runs or replays a keyed durable step with explicit StepIdempotency and retry policy.
-pub fn (mut r Run) execute_step(mut ctx bctx.Context, spec StepSpec, step_fn StepFn, user_data voidptr) !StepOutcome {
+fn validate_step_spec(r &Run, spec &StepSpec, step_fn StepFn) !int {
+	if spec.step_name == '' || spec.step_name.len > r.max_id_bytes
+		|| spec.idempotency_key == '' || spec.idempotency_key.len > r.max_id_bytes
+		|| step_fn == unsafe { nil } {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid step spec')
+	}
+	if spec.input.len > r.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'step input exceeds max_payload_bytes')
+	}
+	if spec.idempotency == .unset || spec.retry_match == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'step idempotency and retry_match must be set')
+	}
+	if spec.idempotency == .non_idempotent && spec.retry_match != .never_retry {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'non_idempotent step must use never_retry')
+	}
+	if spec.retry_match == .never_retry {
+		if spec.retry.max_attempts != 0 && spec.retry.max_attempts != 1 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'never_retry requires max_attempts 0 or 1')
+		}
+		return 1
+	}
+	if spec.retry_match == .use_predicate && spec.classify_retry == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'use_predicate requires classify_retry callback')
+	}
+	resilience.validate_retry_policy(spec.retry) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid step retry policy')
+	}
+	if spec.retry.clock.domain_id() != r.clock_domain_id {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'retry policy clock domain mismatch')
+	}
+	if spec.idempotency == .idempotent_only && spec.retry.idempotency != .idempotent_only {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'retry policy idempotency mismatch')
+	}
+	if spec.idempotency == .deduplicated_key && spec.retry.idempotency != .deduplicated_key {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'retry policy idempotency mismatch')
+	}
+	return spec.retry.max_attempts
+}
+
+fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget &resources.Quota, has_budget bool, step_fn StepFn, user_data voidptr) !StepOutcome {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized workflow run')
 	}
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = ctx
-	_ = spec
-	_ = step_fn
-	_ = user_data
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	check_wf_ctx(&ctx)!
+	max_attempts := validate_step_spec(r, &spec, step_fn)!
+
+	mut idx := r.find_step_idx(spec.idempotency_key)
+	mut next_attempt := u32(1)
+	mut cur_rng := spec.retry.seed
+	mut acquired_recovery_token := false
+	if idx >= 0 {
+		existing := &r.steps[idx]
+		if existing.step_name != spec.step_name || existing.idempotency != spec.idempotency
+			|| existing.effect_id != spec.effect_id
+			|| !bytes_equal_wf(existing.input, spec.input) {
+			return errors.new_literal(err_nondeterministic_replay, .conflict, 'nondeterministic step replay')
+		}
+		if existing.status == .succeeded {
+			return StepOutcome{
+				disposition: .replayed
+				attempt:     existing.attempt
+				replayed:    true
+				payload:     clone_bytes_wf(existing.result_payload)
+			}
+		}
+		if existing.status == .failed_permanent {
+			return errors.new_literal(err_step_failed, .unavailable, 'step failed permanently')
+		}
+		if existing.status == .uncertain {
+			if existing.idempotency == .non_idempotent || r.uncertain_policy == .mark_uncertain {
+				return errors.new_literal(err_uncertain_step, .conflict, 'uncertain step requires explicit reconciliation')
+			}
+			if r.status_val != .running {
+				return errors.new_literal(err_invalid_state, .conflict, 'workflow run is not running')
+			}
+			if max_attempts < 2 {
+				return errors.new_literal(err_uncertain_step, .conflict, 'uncertain step requires explicit reconciliation when max_attempts < 2')
+			}
+			if int(existing.attempt) >= max_attempts {
+				return errors.new_literal(err_step_failed, .unavailable, 'step retry attempts exhausted')
+			}
+			if existing.attempt == max_u32 {
+				return errors.new_literal(err_overflow, .invalid_input, 'step attempt overflow')
+			}
+			next_attempt = existing.attempt + 1
+			cur_rng = if existing.has_rng_state { existing.rng_state } else { spec.retry.seed }
+			if has_budget {
+				mut q := unsafe { &resources.Quota(budget) }
+				mut acquired := false
+				if aq := q.try_acquire(1) {
+					acquired = aq
+				} else {
+					errors.destroy_error(err)
+				}
+				if !acquired {
+					return errors.new_literal(err_retry_budget_exhausted, .limit_exceeded, 'retry budget exhausted')
+				}
+				acquired_recovery_token = true
+			}
+		} else if existing.status == .failed_retryable {
+			if r.status_val != .running {
+				return errors.new_literal(err_invalid_state, .conflict, 'workflow run is not running')
+			}
+			now_check := r.clock.now_ns()
+			if now_check < r.last_observed_now_ns {
+				return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+			}
+			if now_check < existing.next_retry_at_ns {
+				return StepOutcome{
+					disposition:      .scheduled_retry
+					attempt:          existing.attempt
+					replayed:         false
+					next_retry_at_ns: existing.next_retry_at_ns
+				}
+			}
+			if int(existing.attempt) >= max_attempts {
+				return errors.new_literal(err_step_failed, .unavailable, 'step retry attempts exhausted')
+			}
+			if existing.attempt == max_u32 {
+				return errors.new_literal(err_overflow, .invalid_input, 'step attempt overflow')
+			}
+			next_attempt = existing.attempt + 1
+			cur_rng = if existing.has_rng_state { existing.rng_state } else { spec.retry.seed }
+		} else {
+			return errors.new_literal(err_invalid_state, .conflict, 'invalid step state')
+		}
+	} else {
+		if r.status_val == .awaiting_reconciliation {
+			return errors.new_literal(err_uncertain_step, .conflict, 'workflow run awaiting reconciliation')
+		}
+		if r.status_val != .running {
+			return errors.new_literal(err_invalid_state, .conflict, 'workflow run is not running')
+		}
+		if r.steps.len >= r.max_steps {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_steps exceeded')
+		}
+	}
+
+	now_ns := r.clock.now_ns()
+	if now_ns < r.last_observed_now_ns {
+		if acquired_recovery_token {
+			mut q := unsafe { &resources.Quota(budget) }
+			q.release(1) or { errors.destroy_error(err) }
+		}
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
+
+	disp_rec := WfRecord{
+		kind:            .step_dispatched
+		step_name:       spec.step_name
+		idempotency_key: spec.idempotency_key
+		idempotency:     spec.idempotency
+		effect_id:       spec.effect_id
+		attempt:         next_attempt
+		observed_now_ns: now_ns
+		input:           spec.input
+	}
+	_ = r.append_wf_record(disp_rec) or {
+		if acquired_recovery_token {
+			mut q := unsafe { &resources.Quota(budget) }
+			q.release(1) or { errors.destroy_error(err) }
+		}
+		return err
+	}
+	r.last_observed_now_ns = now_ns
+
+	if idx < 0 {
+		r.steps << StepEntry{
+			step_name:       spec.step_name.clone()
+			idempotency_key: spec.idempotency_key.clone()
+			idempotency:     spec.idempotency
+			effect_id:       spec.effect_id
+			input:           clone_bytes_wf(spec.input)
+			attempt:         next_attempt
+			status:          .pending
+			rng_state:       cur_rng
+		}
+		idx = r.steps.len - 1
+		empty_p := []u8{}
+		_ = r.receipts.record(state.ReceiptSpec{
+			idempotency_key: spec.idempotency_key
+			effect_id:       spec.effect_id
+			attempt:         next_attempt
+			status:          .pending
+			result_payload:  empty_p
+		}) or { return map_receipt_err(err) }
+	} else {
+		if r.steps[idx].status == .uncertain {
+			empty_p := []u8{}
+			r.receipts.reconcile(spec.idempotency_key, .failed_retryable, r.steps[idx].attempt,
+				r.steps[idx].error_code, empty_p) or { return map_receipt_err(err) }
+		}
+		r.steps[idx].attempt = next_attempt
+		r.steps[idx].status = .pending
+		empty_p := []u8{}
+		_ = r.receipts.record(state.ReceiptSpec{
+			idempotency_key: spec.idempotency_key
+			effect_id:       spec.effect_id
+			attempt:         next_attempt
+			status:          .pending
+			result_payload:  empty_p
+		}) or { return map_receipt_err(err) }
+	}
+
+	att := StepAttempt{
+		run_id:          r.run_id_str
+		step_name:       spec.step_name
+		idempotency_key: spec.idempotency_key
+		attempt:         next_attempt
+		input:           spec.input
+	}
+	mut has_step_err := false
+	mut cb_code := 0
+	mut retryable := false
+	res := step_fn(mut ctx, att, user_data) or {
+		has_step_err = true
+		cb_code = errors.code_of(err)
+		cb_cat := errors.category_of(err)
+		if ctx.is_done() || cb_cat == .canceled {
+			retryable = false
+		} else if spec.retry_match == .use_predicate {
+			retryable = spec.classify_retry(err, spec.classify_data)
+		} else if spec.retry_match == .retry_transient_categories {
+			retryable = (cb_cat == .unavailable || cb_cat == .timeout)
+		}
+		errors.destroy_error(err)
+		StepResult{}
+	}
+	if !has_step_err {
+		return r.finish_step_success(idx, spec, next_attempt, res)
+	} else {
+		after_now := r.clock.now_ns()
+		if after_now < r.last_observed_now_ns {
+			r.mark_step_uncertain_on_io_err(idx)
+			return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+		}
+		if retryable && int(next_attempt) < max_attempts {
+			if has_budget {
+				mut q := unsafe { &resources.Quota(budget) }
+				mut acquired := false
+				if aq := q.try_acquire(1) {
+					acquired = aq
+				} else {
+					errors.destroy_error(err)
+				}
+				if !acquired {
+					fail_rec := WfRecord{
+						kind:            .step_failed_permanent
+						idempotency_key: spec.idempotency_key
+						attempt:         next_attempt
+						error_code:      i32(err_retry_budget_exhausted)
+						observed_now_ns: after_now
+					}
+					_ = r.append_wf_record(fail_rec) or {
+						r.mark_step_uncertain_on_io_err(idx)
+						return err
+					}
+					r.last_observed_now_ns = after_now
+					r.steps[idx].status = .failed_permanent
+					r.steps[idx].error_code = err_retry_budget_exhausted
+					empty_p := []u8{}
+					_ = r.receipts.record(state.ReceiptSpec{
+						idempotency_key: spec.idempotency_key
+						effect_id:       spec.effect_id
+						attempt:         next_attempt
+						status:          .failed_permanent
+						error_code:      err_retry_budget_exhausted
+						result_payload:  empty_p
+					}) or { return map_receipt_err(err) }
+					return errors.new_literal(err_retry_budget_exhausted, .limit_exceeded, 'retry budget exhausted')
+				}
+			}
+			delay_ns, next_rng := compute_retry_delay_ns(spec.retry, int(next_attempt),
+				cur_rng) or {
+				err_code := errors.code_of(err)
+				errors.destroy_error(err)
+				fail_rec := WfRecord{
+					kind:            .step_failed_permanent
+					idempotency_key: spec.idempotency_key
+					attempt:         next_attempt
+					error_code:      i32(err_code)
+					observed_now_ns: after_now
+				}
+				_ = r.append_wf_record(fail_rec) or {
+					r.mark_step_uncertain_on_io_err(idx)
+					return err
+				}
+				r.last_observed_now_ns = after_now
+				r.steps[idx].status = .failed_permanent
+				r.steps[idx].error_code = err_code
+				empty_p := []u8{}
+				_ = r.receipts.record(state.ReceiptSpec{
+					idempotency_key: spec.idempotency_key
+					effect_id:       spec.effect_id
+					attempt:         next_attempt
+					status:          .failed_permanent
+					error_code:      err_code
+					result_payload:  empty_p
+				}) or { return map_receipt_err(err) }
+				return errors.new_literal(err_invalid_config, .invalid_input, 'invalid retry backoff parameters')
+			}
+			fire_at_ns := memory.checked_add_u64(after_now, delay_ns) or {
+				errors.destroy_error(err)
+				fail_rec := WfRecord{
+					kind:            .step_failed_permanent
+					idempotency_key: spec.idempotency_key
+					attempt:         next_attempt
+					error_code:      i32(err_overflow)
+					observed_now_ns: after_now
+				}
+				_ = r.append_wf_record(fail_rec) or {
+					r.mark_step_uncertain_on_io_err(idx)
+					return err
+				}
+				r.last_observed_now_ns = after_now
+				r.steps[idx].status = .failed_permanent
+				r.steps[idx].error_code = err_overflow
+				empty_p := []u8{}
+				_ = r.receipts.record(state.ReceiptSpec{
+					idempotency_key: spec.idempotency_key
+					effect_id:       spec.effect_id
+					attempt:         next_attempt
+					status:          .failed_permanent
+					error_code:      err_overflow
+					result_payload:  empty_p
+				}) or { return map_receipt_err(err) }
+				return errors.new_literal(err_overflow, .invalid_input, 'retry timestamp overflow')
+			}
+			ret_rec := WfRecord{
+				kind:             .step_failed_retryable
+				idempotency_key:  spec.idempotency_key
+				attempt:          next_attempt
+				error_code:       i32(cb_code)
+				rng_state:        next_rng
+				next_retry_at_ns: fire_at_ns
+				observed_now_ns:  after_now
+			}
+			_ = r.append_wf_record(ret_rec) or {
+				r.mark_step_uncertain_on_io_err(idx)
+				return err
+			}
+			r.last_observed_now_ns = after_now
+			r.steps[idx].status = .failed_retryable
+			r.steps[idx].error_code = cb_code
+			r.steps[idx].rng_state = next_rng
+			r.steps[idx].has_rng_state = true
+			r.steps[idx].next_retry_at_ns = fire_at_ns
+			empty_p := []u8{}
+			_ = r.receipts.record(state.ReceiptSpec{
+				idempotency_key: spec.idempotency_key
+				effect_id:       spec.effect_id
+				attempt:         next_attempt
+				status:          .failed_retryable
+				error_code:      cb_code
+				result_payload:  empty_p
+			}) or { return map_receipt_err(err) }
+			return StepOutcome{
+				disposition:      .scheduled_retry
+				attempt:          next_attempt
+				replayed:         false
+				next_retry_at_ns: fire_at_ns
+			}
+		}
+
+		perm_rec := WfRecord{
+			kind:            .step_failed_permanent
+			idempotency_key: spec.idempotency_key
+			attempt:         next_attempt
+			error_code:      i32(cb_code)
+			observed_now_ns: after_now
+		}
+		_ = r.append_wf_record(perm_rec) or {
+			r.mark_step_uncertain_on_io_err(idx)
+			return err
+		}
+		r.last_observed_now_ns = after_now
+		r.steps[idx].status = .failed_permanent
+		r.steps[idx].error_code = cb_code
+		empty_p := []u8{}
+		_ = r.receipts.record(state.ReceiptSpec{
+			idempotency_key: spec.idempotency_key
+			effect_id:       spec.effect_id
+			attempt:         next_attempt
+			status:          .failed_permanent
+			error_code:      cb_code
+			result_payload:  empty_p
+		}) or { return map_receipt_err(err) }
+		return errors.new_literal(err_step_failed, .unavailable, 'workflow step failed permanently')
+	}
+}
+
+fn (mut r Run) finish_step_success(idx int, spec StepSpec, next_attempt u32, res StepResult) !StepOutcome {
+	after_now := r.clock.now_ns()
+	if after_now < r.last_observed_now_ns {
+		unsafe {
+			if res.payload.cap > 0 {
+				res.payload.free()
+			}
+		}
+		r.mark_step_uncertain_on_io_err(idx)
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
+	if res.payload.len > r.max_payload_bytes {
+		unsafe {
+			if res.payload.cap > 0 {
+				res.payload.free()
+			}
+		}
+		fail_rec := WfRecord{
+			kind:            .step_failed_permanent
+			idempotency_key: spec.idempotency_key
+			attempt:         next_attempt
+			error_code:      i32(err_limit_exceeded)
+			observed_now_ns: after_now
+		}
+		_ = r.append_wf_record(fail_rec) or {
+			r.mark_step_uncertain_on_io_err(idx)
+			return err
+		}
+		r.last_observed_now_ns = after_now
+		r.steps[idx].status = .failed_permanent
+		r.steps[idx].error_code = err_limit_exceeded
+		empty_p := []u8{}
+		_ = r.receipts.record(state.ReceiptSpec{
+			idempotency_key: spec.idempotency_key
+			effect_id:       spec.effect_id
+			attempt:         next_attempt
+			status:          .failed_permanent
+			error_code:      err_limit_exceeded
+			result_payload:  empty_p
+		}) or { return map_receipt_err(err) }
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'step result exceeds max_payload_bytes')
+	}
+	out_bytes := clone_bytes_wf(res.payload)
+	unsafe {
+		if res.payload.cap > 0 {
+			res.payload.free()
+		}
+	}
+	comp_rec := WfRecord{
+		kind:            .step_completed
+		idempotency_key: spec.idempotency_key
+		attempt:         next_attempt
+		observed_now_ns: after_now
+		result_payload:  out_bytes
+	}
+	_ = r.append_wf_record(comp_rec) or {
+		unsafe {
+			if out_bytes.cap > 0 {
+				out_bytes.free()
+			}
+		}
+		r.mark_step_uncertain_on_io_err(idx)
+		return err
+	}
+	r.last_observed_now_ns = after_now
+	unsafe {
+		if r.steps[idx].result_payload.cap > 0 {
+			r.steps[idx].result_payload.free()
+		}
+	}
+	r.steps[idx].status = .succeeded
+	r.steps[idx].error_code = 0
+	r.steps[idx].result_payload = clone_bytes_wf(out_bytes)
+	_ = r.receipts.record(state.ReceiptSpec{
+		idempotency_key: spec.idempotency_key
+		effect_id:       spec.effect_id
+		attempt:         next_attempt
+		status:          .succeeded
+		result_payload:  out_bytes
+	}) or {
+		unsafe {
+			if out_bytes.cap > 0 {
+				out_bytes.free()
+			}
+		}
+		return map_receipt_err(err)
+	}
+	return StepOutcome{
+		disposition: .executed
+		attempt:     next_attempt
+		replayed:    false
+		payload:     out_bytes
+	}
+}
+
+fn (mut r Run) mark_step_uncertain_on_io_err(idx int) {
+	r.steps[idx].status = .uncertain
+	if r.steps[idx].idempotency == .non_idempotent || r.uncertain_policy == .mark_uncertain {
+		if r.status_val == .running {
+			r.status_val = .awaiting_reconciliation
+		}
+	}
+	empty_p := []u8{}
+	if _ := r.receipts.record(state.ReceiptSpec{
+		idempotency_key: r.steps[idx].idempotency_key
+		effect_id:       r.steps[idx].effect_id
+		attempt:         r.steps[idx].attempt
+		status:          .uncertain
+		error_code:      r.steps[idx].error_code
+		result_payload:  empty_p
+	}) {
+	} else {
+		errors.destroy_error(err)
+	}
+}
+
+// execute_step runs or replays a keyed durable step with explicit StepIdempotency and retry policy.
+pub fn (mut r Run) execute_step(mut ctx bctx.Context, spec StepSpec, step_fn StepFn, user_data voidptr) !StepOutcome {
+	return r.execute_step_internal(mut ctx, spec, unsafe { nil }, false, step_fn, user_data)
 }
 
 // execute_step_with_budget runs or replays a keyed durable step bounded by a base.resources.Quota retry budget.
 pub fn (mut r Run) execute_step_with_budget(mut ctx bctx.Context, spec StepSpec, mut budget resources.Quota, step_fn StepFn, user_data voidptr) !StepOutcome {
-	if !r.initialized {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized workflow run')
-	}
-	if r.closed {
-		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
-	}
-	_ = ctx
-	_ = spec
-	_ = budget
-	_ = step_fn
-	_ = user_data
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	return r.execute_step_internal(mut ctx, spec, &budget, true, step_fn, user_data)
 }
 
 // apply_effect bridges a declarative state.EffectView into a durable step, timer, or compensation.
@@ -550,10 +1864,44 @@ pub fn (mut r Run) apply_effect(mut ctx bctx.Context, eff state.EffectView, opts
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = ctx
-	_ = eff
-	_ = opts
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	check_wf_ctx(&ctx)!
+	match eff.kind {
+		.unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'unset effect kind')
+		}
+		.schedule_timer {
+			fire_at := r.schedule_timer(mut ctx, eff.idempotency_key, eff.delay_ns)!
+			return StepOutcome{
+				disposition:      .timer_scheduled
+				next_retry_at_ns: fire_at
+				timer_id_str:     eff.idempotency_key.clone()
+			}
+		}
+		.compensate {
+			r.register_compensation(mut ctx, CompensationSpec{
+				idempotency_key: eff.idempotency_key
+				idempotency:     opts.idempotency
+				target:          eff.target
+				payload:         eff.payload
+			})!
+			return StepOutcome{
+				disposition: .compensation_registered
+			}
+		}
+		.command, .emit_event, .custom {
+			return r.execute_step(mut ctx, StepSpec{
+				step_name:       eff.target
+				idempotency_key: eff.idempotency_key
+				idempotency:     opts.idempotency
+				effect_id:       eff.effect_id
+				input:           eff.payload
+				retry:           opts.retry
+				retry_match:     opts.retry_match
+				classify_retry:  opts.classify_retry
+				classify_data:   opts.classify_data
+			}, opts.step_fn, opts.user_data)
+		}
+	}
 }
 
 // reconcile_step explicitly resolves an .uncertain step after inspecting external state.
@@ -564,12 +1912,49 @@ pub fn (mut r Run) reconcile_step(mut ctx bctx.Context, idempotency_key string, 
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = ctx
-	_ = idempotency_key
-	_ = resolved
-	_ = error_code
-	_ = result_payload
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	check_wf_ctx(&ctx)!
+	if idempotency_key == '' || idempotency_key.len > r.max_id_bytes {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid step idempotency_key')
+	}
+	if result_payload.len > r.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'reconcile payload exceeds max_payload_bytes')
+	}
+	if resolved != .succeeded && resolved != .failed_permanent && resolved != .failed_retryable {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid reconcile target status')
+	}
+	idx := r.find_step_idx(idempotency_key)
+	if idx < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'step not found for reconciliation')
+	}
+	if r.steps[idx].status != .uncertain {
+		return errors.new_literal(err_invalid_state, .conflict, 'step is not uncertain')
+	}
+	now_ns := r.clock.now_ns()
+	if now_ns < r.last_observed_now_ns {
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
+	rec := WfRecord{
+		kind:            .step_reconciled
+		idempotency_key: idempotency_key
+		resolved_status: resolved
+		attempt:         r.steps[idx].attempt
+		error_code:      i32(error_code)
+		observed_now_ns: now_ns
+		result_payload:  result_payload
+	}
+	_ = r.append_wf_record(rec)!
+	r.last_observed_now_ns = now_ns
+	unsafe {
+		if r.steps[idx].result_payload.cap > 0 {
+			r.steps[idx].result_payload.free()
+		}
+	}
+	r.steps[idx].status = resolved
+	r.steps[idx].error_code = error_code
+	r.steps[idx].result_payload = clone_bytes_wf(result_payload)
+	r.receipts.reconcile(idempotency_key, resolved, r.steps[idx].attempt, error_code,
+		result_payload) or { return map_receipt_err(err) }
+	r.resolve_reconciliation_status()
 }
 
 // complete durably transitions r to .completed with output payload.
@@ -580,9 +1965,39 @@ pub fn (mut r Run) complete(mut ctx bctx.Context, output []u8) ! {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = ctx
-	_ = output
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	check_wf_ctx(&ctx)!
+	if output.len > r.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'output payload exceeds max_payload_bytes')
+	}
+	if r.has_uncertain_items() {
+		return errors.new_literal(err_uncertain_step, .conflict, 'cannot complete workflow with uncertain items')
+	}
+	if r.status_val != .running {
+		return errors.new_literal(err_invalid_state, .conflict, 'cannot complete workflow in current state')
+	}
+	for i in 0 .. r.steps.len {
+		if r.steps[i].status == .pending {
+			return errors.new_literal(err_invalid_state, .conflict, 'cannot complete workflow with pending steps')
+		}
+	}
+	now_ns := r.clock.now_ns()
+	if now_ns < r.last_observed_now_ns {
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
+	rec := WfRecord{
+		kind:            .run_completed
+		observed_now_ns: now_ns
+		output:          output
+	}
+	_ = r.append_wf_record(rec)!
+	r.last_observed_now_ns = now_ns
+	unsafe {
+		if r.output_bytes.cap > 0 {
+			r.output_bytes.free()
+		}
+	}
+	r.output_bytes = clone_bytes_wf(output)
+	r.status_val = .completed
 }
 
 // fail durably transitions r to .failed with error_code.
@@ -593,9 +2008,24 @@ pub fn (mut r Run) fail(mut ctx bctx.Context, error_code int) ! {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = ctx
-	_ = error_code
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	check_wf_ctx(&ctx)!
+	if r.status_val != .running && r.status_val != .awaiting_reconciliation {
+		return errors.new_literal(err_invalid_state, .conflict, 'cannot fail workflow in current state')
+	}
+	now_ns := r.clock.now_ns()
+	if now_ns < r.last_observed_now_ns {
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
+	rec := WfRecord{
+		kind:            .run_failed
+		error_code:      i32(error_code)
+		observed_now_ns: now_ns
+	}
+	_ = r.append_wf_record(rec)!
+	r.last_observed_now_ns = now_ns
+	r.run_error_code = error_code
+	r.had_run_failed = true
+	r.status_val = .failed
 }
 
 // cancel durably transitions r to .canceled.
@@ -606,8 +2036,21 @@ pub fn (mut r Run) cancel(mut ctx bctx.Context) ! {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	_ = ctx
-	return errors.new_literal(70199, .unsupported, 'not implemented')
+	check_wf_ctx(&ctx)!
+	if r.status_val != .running && r.status_val != .awaiting_reconciliation {
+		return errors.new_literal(err_invalid_state, .conflict, 'cannot cancel workflow in current state')
+	}
+	now_ns := r.clock.now_ns()
+	if now_ns < r.last_observed_now_ns {
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
+	rec := WfRecord{
+		kind:            .run_canceled
+		observed_now_ns: now_ns
+	}
+	_ = r.append_wf_record(rec)!
+	r.last_observed_now_ns = now_ns
+	r.status_val = .canceled
 }
 
 // sync flushes the underlying storage.journal according to its DurabilityMode.
@@ -646,7 +2089,25 @@ pub fn (mut r Run) destroy() {
 	}
 	r.j.destroy()
 	r.receipts.destroy()
+	for i in 0 .. r.steps.len {
+		r.steps[i].destroy()
+	}
+	for i in 0 .. r.timers.len {
+		r.timers[i].destroy()
+	}
+	for i in 0 .. r.compensations.len {
+		r.compensations[i].destroy()
+	}
 	unsafe {
+		if r.steps.cap > 0 {
+			r.steps.free()
+		}
+		if r.timers.cap > 0 {
+			r.timers.free()
+		}
+		if r.compensations.cap > 0 {
+			r.compensations.free()
+		}
 		if r.run_id_str.len > 0 {
 			r.run_id_str.free()
 		}

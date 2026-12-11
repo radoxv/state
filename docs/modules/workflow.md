@@ -37,7 +37,9 @@
      explicit `reconcile_step(...)` or `reconcile_compensation(...)`.
    - Under `.retry_if_deduplicated`, automatic resume retry is permitted
      strictly when the persisted original `StepIdempotency` is
-     `.idempotent_only` or `.deduplicated_key`.
+     `.idempotent_only` or `.deduplicated_key` AND `max_attempts >= 2`
+     (a `.never_retry` step with `max_attempts == 1` returns
+     `err_uncertain_step` `70112` and requires explicit reconciliation).
    - Under `.fsync_data`/`.fsync_full`, dispatch is synced to the OS driver
      before callback execution; under `.buffered_write`, crash detection covers
      process crashes where the OS page cache survives (not power loss).
@@ -53,8 +55,12 @@
 6. **LIFO Saga Compensations (`register_compensation`, `compensate`,
    `reconcile_compensation`):** executes pending compensations strictly in
    reverse registration order with full crash-after-dispatch uncertainty
-   handling and explicit run-state rules (`.completed`/`.canceled`/
-   `.awaiting_reconciliation` -> `70109`; `.compensated` -> 0-write no-op).
+   handling and explicit run-state rules: `.completed`/`.canceled` -> `70109`;
+   `.awaiting_reconciliation` returns `err_uncertain_step` (`70112`) if any
+   compensation is `.uncertain` (and cannot auto-retry) or `err_invalid_state`
+   (`70109`) if the run is awaiting reconciliation of an unrelated step;
+   `.compensated` -> 0-write no-op. `status` transitions to `.compensating`
+   only after the first `comp_dispatched` append succeeds.
 7. **Lossless `WFS1` Snapshots, Compaction & `state.EffectView` Bridge:**
    `checkpoint()` encodes complete run state (including `effect_id`,
    `idempotency`, exact `input`, retry RNG, timers, compensations, and clock

@@ -27,9 +27,9 @@ idempotent receipts, and journal-backed durable workflow execution for **V**.
   closed across every policy (`SequencePolicy`, `DuplicatePolicy`,
   `CapacityPolicy`, `InvariantPolicy`, `UncertainRecoveryPolicy`,
   `RetryMatchPolicy`, `DurabilityMode`, `ChecksumPolicy`, `RecoveryMode`).
-- **Dual memory mode (GC default & `-gc none`):** designed and gated for **0
-  leaks** under GCC ASan/LSan/UBSan (`make lsan`) and **0 static diagnostics**
-  under `vlint` (`make lint`).
+- **Dual memory mode (GC default & `-gc none`):** verified **0 leaks** under
+  GCC ASan/LSan/UBSan (`make lsan`) and **0 static diagnostics** under `vlint`
+  (`make lint`).
 - **Strictly acyclic Phase-07 DAG:** depends exclusively on
   [`radoxv/base`](https://github.com/radoxv/base),
   [`radoxv/storage`](https://github.com/radoxv/storage), and

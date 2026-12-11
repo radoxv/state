@@ -5,6 +5,7 @@ module workflow
 import base.errors
 import codec
 import memory
+import state
 
 // Binary layout constants for WFJ1 records and WFS1 snapshots.
 pub const workflow_record_magic = [u8(`W`), `F`, `J`, `1`]!
@@ -42,4 +43,942 @@ fn map_codec_err(err IError) IError {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'workflow binary limit exceeded')
 	}
 	return errors.new_literal(err_corrupt_history, .corrupt, 'corrupt workflow binary record')
+}
+
+enum WfRecordKind {
+	unset                 = 0
+	run_started           = 1
+	step_dispatched       = 2
+	step_completed        = 3
+	step_failed_retryable = 4
+	step_failed_permanent = 5
+	step_reconciled       = 6
+	timer_scheduled       = 7
+	timer_fired           = 8
+	timer_canceled        = 9
+	comp_registered       = 10
+	comp_dispatched       = 11
+	comp_completed        = 12
+	comp_failed           = 13
+	comp_reconciled       = 14
+	run_completed         = 15
+	run_failed            = 16
+	run_canceled          = 17
+	run_compensated       = 18
+}
+
+struct StepEntry {
+mut:
+	step_name        string
+	idempotency_key  string
+	idempotency      StepIdempotency
+	effect_id        u64
+	input            []u8
+	attempt          u32
+	status           state.ReceiptStatus
+	error_code       int
+	has_rng_state    bool
+	rng_state        u64
+	next_retry_at_ns u64
+	result_payload   []u8
+}
+
+fn (mut e StepEntry) destroy() {
+	unsafe {
+		if e.step_name.len > 0 {
+			e.step_name.free()
+		}
+		if e.idempotency_key.len > 0 {
+			e.idempotency_key.free()
+		}
+		if e.input.cap > 0 {
+			e.input.free()
+		}
+		if e.result_payload.cap > 0 {
+			e.result_payload.free()
+		}
+	}
+	e = StepEntry{}
+}
+
+struct TimerEntry {
+mut:
+	timer_id   string
+	timer_seq  u64
+	delay_ns   u64
+	fire_at_ns u64
+	status     TimerStatus
+}
+
+fn (mut t TimerEntry) destroy() {
+	unsafe {
+		if t.timer_id.len > 0 {
+			t.timer_id.free()
+		}
+	}
+	t = TimerEntry{}
+}
+
+struct CompEntry {
+mut:
+	comp_seq        u64
+	idempotency_key string
+	idempotency     StepIdempotency
+	target          string
+	payload         []u8
+	status          CompensationStatus
+	attempts        u32
+	error_code      int
+}
+
+fn (mut c CompEntry) destroy() {
+	unsafe {
+		if c.idempotency_key.len > 0 {
+			c.idempotency_key.free()
+		}
+		if c.target.len > 0 {
+			c.target.free()
+		}
+		if c.payload.cap > 0 {
+			c.payload.free()
+		}
+	}
+	c = CompEntry{}
+}
+
+struct WfRecord {
+mut:
+	kind             WfRecordKind
+	run_id           string
+	workflow_name    string
+	schema_version   u32
+	clock_domain_id  u64
+	clock_epoch      u64
+	observed_now_ns  u64
+	step_name        string
+	idempotency_key  string
+	idempotency      StepIdempotency
+	effect_id        u64
+	attempt          u32
+	input            []u8
+	result_payload   []u8
+	error_code       i32
+	rng_state        u64
+	next_retry_at_ns u64
+	resolved_status  state.ReceiptStatus
+	timer_id         string
+	timer_seq        u64
+	delay_ns         u64
+	fire_at_ns       u64
+	comp_seq         u64
+	target           string
+	payload          []u8
+	output           []u8
+}
+
+fn (mut r WfRecord) destroy() {
+	unsafe {
+		if r.run_id.len > 0 {
+			r.run_id.free()
+		}
+		if r.workflow_name.len > 0 {
+			r.workflow_name.free()
+		}
+		if r.step_name.len > 0 {
+			r.step_name.free()
+		}
+		if r.idempotency_key.len > 0 {
+			r.idempotency_key.free()
+		}
+		if r.input.cap > 0 {
+			r.input.free()
+		}
+		if r.result_payload.cap > 0 {
+			r.result_payload.free()
+		}
+		if r.timer_id.len > 0 {
+			r.timer_id.free()
+		}
+		if r.target.len > 0 {
+			r.target.free()
+		}
+		if r.payload.cap > 0 {
+			r.payload.free()
+		}
+		if r.output.cap > 0 {
+			r.output.free()
+		}
+	}
+	r = WfRecord{}
+}
+
+struct WfSnapshot {
+mut:
+	run_id               string
+	workflow_name        string
+	schema_version       u32
+	clock_domain_id      u64
+	clock_epoch          u64
+	last_observed_now_ns u64
+	status               RunStatus
+	next_timer_seq       u64
+	next_comp_seq        u64
+	run_error_code       i32
+	output               []u8
+	steps                []StepEntry
+	timers               []TimerEntry
+	compensations        []CompEntry
+}
+
+fn (mut s WfSnapshot) destroy() {
+	for i in 0 .. s.steps.len {
+		s.steps[i].destroy()
+	}
+	for i in 0 .. s.timers.len {
+		s.timers[i].destroy()
+	}
+	for i in 0 .. s.compensations.len {
+		s.compensations[i].destroy()
+	}
+	unsafe {
+		if s.steps.cap > 0 {
+			s.steps.free()
+		}
+		if s.timers.cap > 0 {
+			s.timers.free()
+		}
+		if s.compensations.cap > 0 {
+			s.compensations.free()
+		}
+		if s.run_id.len > 0 {
+			s.run_id.free()
+		}
+		if s.workflow_name.len > 0 {
+			s.workflow_name.free()
+		}
+		if s.output.cap > 0 {
+			s.output.free()
+		}
+	}
+	s = WfSnapshot{}
+}
+
+fn clone_bytes_wf(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut out := []u8{len: src.len, cap: src.len}
+	for i in 0 .. src.len {
+		out[i] = src[i]
+	}
+	return out
+}
+
+fn bytes_equal_wf(a []u8, b []u8) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn write_wf_str(mut w codec.Writer, s string) ! {
+	w.write_uvarint(u64(s.len))!
+	w.write_utf8(s)!
+}
+
+fn read_wf_str_owned(mut r codec.Reader, max_id_bytes int) !string {
+	slen := r.read_uvarint()!
+	if slen > u64(max_id_bytes) {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'workflow string exceeds max_id_bytes')
+	}
+	sv := r.read_utf8_view(int(slen))!
+	if sv == '' {
+		return ''
+	}
+	return sv.clone()
+}
+
+fn read_wf_payload_owned(mut r codec.Reader, max_payload_bytes int) ![]u8 {
+	pv := r.read_length_prefixed_view()!
+	if pv.len > max_payload_bytes {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'workflow payload exceeds max_payload_bytes')
+	}
+	return clone_bytes_wf(pv)
+}
+
+fn decode_step_idempotency(v u8) !StepIdempotency {
+	return match v {
+		1 { StepIdempotency.non_idempotent }
+		2 { StepIdempotency.idempotent_only }
+		3 { StepIdempotency.deduplicated_key }
+		else { errors.new_literal(err_corrupt_history, .corrupt, 'invalid step idempotency tag') }
+	}
+}
+
+fn decode_receipt_status(v u8) !state.ReceiptStatus {
+	return match v {
+		1 { state.ReceiptStatus.pending }
+		2 { state.ReceiptStatus.succeeded }
+		3 { state.ReceiptStatus.failed_retryable }
+		4 { state.ReceiptStatus.failed_permanent }
+		5 { state.ReceiptStatus.uncertain }
+		else { errors.new_literal(err_corrupt_history, .corrupt, 'invalid receipt status tag') }
+	}
+}
+
+fn decode_timer_status(v u8) !TimerStatus {
+	return match v {
+		1 { TimerStatus.pending }
+		2 { TimerStatus.fired }
+		3 { TimerStatus.canceled }
+		else { errors.new_literal(err_corrupt_history, .corrupt, 'invalid timer status tag') }
+	}
+}
+
+fn decode_comp_status(v u8) !CompensationStatus {
+	return match v {
+		1 { CompensationStatus.registered }
+		2 { CompensationStatus.in_flight }
+		3 { CompensationStatus.completed }
+		4 { CompensationStatus.failed }
+		5 { CompensationStatus.uncertain }
+		else {
+			errors.new_literal(err_corrupt_history, .corrupt, 'invalid compensation status tag')
+		}
+	}
+}
+
+fn decode_run_status(v u8) !RunStatus {
+	return match v {
+		1 { RunStatus.running }
+		2 { RunStatus.awaiting_reconciliation }
+		3 { RunStatus.compensating }
+		4 { RunStatus.completed }
+		5 { RunStatus.failed }
+		6 { RunStatus.compensated }
+		7 { RunStatus.canceled }
+		else { errors.new_literal(err_corrupt_history, .corrupt, 'invalid run status tag') }
+	}
+}
+
+fn encode_wfj1_into(mut buf []u8, cfg RunConfig, rec WfRecord) !int {
+	lim := workflow_codec_limits(cfg)!
+	mut w := codec.new_writer_into(mut buf, .little, lim) or { return map_codec_err(err) }
+	w.write_u8(workflow_record_magic[0]) or { return map_codec_err(err) }
+	w.write_u8(workflow_record_magic[1]) or { return map_codec_err(err) }
+	w.write_u8(workflow_record_magic[2]) or { return map_codec_err(err) }
+	w.write_u8(workflow_record_magic[3]) or { return map_codec_err(err) }
+	w.write_u16_le(workflow_format_version) or { return map_codec_err(err) }
+	w.write_u8(u8(rec.kind)) or { return map_codec_err(err) }
+	w.write_u8(u8(0)) or { return map_codec_err(err) }
+	match rec.kind {
+		.run_started {
+			write_wf_str(mut w, rec.run_id) or { return map_codec_err(err) }
+			write_wf_str(mut w, rec.workflow_name) or { return map_codec_err(err) }
+			w.write_u32_le(rec.schema_version) or { return map_codec_err(err) }
+			w.write_u64_le(rec.clock_domain_id) or { return map_codec_err(err) }
+			w.write_u64_le(rec.clock_epoch) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.step_dispatched {
+			write_wf_str(mut w, rec.step_name) or { return map_codec_err(err) }
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u8(u8(rec.idempotency)) or { return map_codec_err(err) }
+			w.write_u64_le(rec.effect_id) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+			w.write_length_prefixed(rec.input) or { return map_codec_err(err) }
+		}
+		.step_completed {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+			w.write_length_prefixed(rec.result_payload) or { return map_codec_err(err) }
+		}
+		.step_failed_retryable {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_i32(rec.error_code) or { return map_codec_err(err) }
+			w.write_u64_le(rec.rng_state) or { return map_codec_err(err) }
+			w.write_u64_le(rec.next_retry_at_ns) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.step_failed_permanent {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_i32(rec.error_code) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.step_reconciled {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u8(u8(rec.resolved_status)) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_i32(rec.error_code) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+			w.write_length_prefixed(rec.result_payload) or { return map_codec_err(err) }
+		}
+		.timer_scheduled {
+			write_wf_str(mut w, rec.timer_id) or { return map_codec_err(err) }
+			w.write_u64_le(rec.timer_seq) or { return map_codec_err(err) }
+			w.write_u64_le(rec.delay_ns) or { return map_codec_err(err) }
+			w.write_u64_le(rec.fire_at_ns) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.timer_fired, .timer_canceled {
+			write_wf_str(mut w, rec.timer_id) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.comp_registered {
+			w.write_u64_le(rec.comp_seq) or { return map_codec_err(err) }
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u8(u8(rec.idempotency)) or { return map_codec_err(err) }
+			write_wf_str(mut w, rec.target) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+			w.write_length_prefixed(rec.payload) or { return map_codec_err(err) }
+		}
+		.comp_dispatched, .comp_completed {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.comp_failed {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u32_le(rec.attempt) or { return map_codec_err(err) }
+			w.write_i32(rec.error_code) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.comp_reconciled {
+			write_wf_str(mut w, rec.idempotency_key) or { return map_codec_err(err) }
+			w.write_u8(u8(rec.resolved_status)) or { return map_codec_err(err) }
+			w.write_i32(rec.error_code) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.run_completed {
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+			w.write_length_prefixed(rec.output) or { return map_codec_err(err) }
+		}
+		.run_failed {
+			w.write_i32(rec.error_code) or { return map_codec_err(err) }
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.run_canceled, .run_compensated {
+			w.write_u64_le(rec.observed_now_ns) or { return map_codec_err(err) }
+		}
+		.unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'unset workflow record kind')
+		}
+	}
+	return w.written_len()
+}
+
+struct Wfj1Header {
+	magic_ok bool
+	version  u16
+	kind_raw u8
+	flags    u8
+}
+
+fn read_wfj1_header(mut r codec.Reader) !Wfj1Header {
+	m0 := r.read_u8()!
+	m1 := r.read_u8()!
+	m2 := r.read_u8()!
+	m3 := r.read_u8()!
+	ver := r.read_u16_le()!
+	kind_raw := r.read_u8()!
+	flags := r.read_u8()!
+	return Wfj1Header{
+		magic_ok: m0 == workflow_record_magic[0] && m1 == workflow_record_magic[1]
+			&& m2 == workflow_record_magic[2] && m3 == workflow_record_magic[3]
+		version:  ver
+		kind_raw: kind_raw
+		flags:    flags
+	}
+}
+
+fn decode_wfj1_body(mut r codec.Reader, cfg RunConfig, mut rec WfRecord) ! {
+	match rec.kind {
+		.run_started {
+			rec.run_id = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.workflow_name = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.schema_version = r.read_u32_le() or { return map_codec_err(err) }
+			rec.clock_domain_id = r.read_u64_le() or { return map_codec_err(err) }
+			rec.clock_epoch = r.read_u64_le() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.run_id == '' || rec.workflow_name == '' || rec.schema_version == 0
+				|| rec.clock_epoch == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid run_started fields')
+			}
+		}
+		.step_dispatched {
+			rec.step_name = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			idem_raw := r.read_u8() or { return map_codec_err(err) }
+			rec.idempotency = decode_step_idempotency(idem_raw)!
+			rec.effect_id = r.read_u64_le() or { return map_codec_err(err) }
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.input = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+				return map_codec_err(err)
+			}
+			if rec.step_name == '' || rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_dispatched fields')
+			}
+		}
+		.step_completed {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.result_payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+				return map_codec_err(err)
+			}
+			if rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_completed fields')
+			}
+		}
+		.step_failed_retryable {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.error_code = r.read_i32() or { return map_codec_err(err) }
+			rec.rng_state = r.read_u64_le() or { return map_codec_err(err) }
+			rec.next_retry_at_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_failed_retryable fields')
+			}
+		}
+		.step_failed_permanent {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.error_code = r.read_i32() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_failed_permanent fields')
+			}
+		}
+		.step_reconciled {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			st_raw := r.read_u8() or { return map_codec_err(err) }
+			rec.resolved_status = decode_receipt_status(st_raw)!
+			if rec.resolved_status != .succeeded && rec.resolved_status != .failed_permanent
+				&& rec.resolved_status != .failed_retryable {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_reconciled status')
+			}
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.error_code = r.read_i32() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.result_payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+				return map_codec_err(err)
+			}
+			if rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_reconciled fields')
+			}
+		}
+		.timer_scheduled {
+			rec.timer_id = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.timer_seq = r.read_u64_le() or { return map_codec_err(err) }
+			rec.delay_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.fire_at_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.timer_id == '' || rec.timer_seq == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid timer_scheduled fields')
+			}
+		}
+		.timer_fired, .timer_canceled {
+			rec.timer_id = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.timer_id == '' {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid timer event fields')
+			}
+		}
+		.comp_registered {
+			rec.comp_seq = r.read_u64_le() or { return map_codec_err(err) }
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			idem_raw := r.read_u8() or { return map_codec_err(err) }
+			rec.idempotency = decode_step_idempotency(idem_raw)!
+			rec.target = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+				return map_codec_err(err)
+			}
+			if rec.comp_seq == 0 || rec.idempotency_key == '' || rec.target == '' {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_registered fields')
+			}
+		}
+		.comp_dispatched, .comp_completed {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp event fields')
+			}
+		}
+		.comp_failed {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			rec.attempt = r.read_u32_le() or { return map_codec_err(err) }
+			rec.error_code = r.read_i32() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.idempotency_key == '' || rec.attempt == 0 {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_failed fields')
+			}
+		}
+		.comp_reconciled {
+			rec.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+				return map_codec_err(err)
+			}
+			st_raw := r.read_u8() or { return map_codec_err(err) }
+			rec.resolved_status = decode_receipt_status(st_raw)!
+			if rec.resolved_status != .succeeded && rec.resolved_status != .failed_permanent
+				&& rec.resolved_status != .failed_retryable {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_reconciled status')
+			}
+			rec.error_code = r.read_i32() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			if rec.idempotency_key == '' {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid comp_reconciled fields')
+			}
+		}
+		.run_completed {
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+			rec.output = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+				return map_codec_err(err)
+			}
+		}
+		.run_failed {
+			rec.error_code = r.read_i32() or { return map_codec_err(err) }
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+		}
+		.run_canceled, .run_compensated {
+			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+		}
+		.unset {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'unset WFJ1 record kind')
+		}
+	}
+	if r.remaining() != 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'trailing bytes in WFJ1 record')
+	}
+}
+
+fn decode_wfj1(raw []u8, cfg RunConfig) !WfRecord {
+	lim := workflow_codec_limits(cfg)!
+	mut r := codec.new_reader(raw, .little, lim) or { return map_codec_err(err) }
+	hdr := read_wfj1_header(mut r) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_history, .corrupt, 'truncated WFJ1 header')
+	}
+	if !hdr.magic_ok || hdr.version != workflow_format_version || hdr.flags != 0
+		|| hdr.kind_raw < 1 || hdr.kind_raw > 18 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFJ1 header')
+	}
+	mut rec := WfRecord{
+		kind: unsafe { WfRecordKind(hdr.kind_raw) }
+	}
+	decode_wfj1_body(mut r, cfg, mut rec) or {
+		rec.destroy()
+		return err
+	}
+	return rec
+}
+
+fn encode_wfs1_into(mut buf []u8, cfg RunConfig, r &Run) !int {
+	lim := workflow_codec_limits(cfg)!
+	mut w := codec.new_writer_into(mut buf, .little, lim) or { return map_codec_err(err) }
+	w.write_u8(workflow_snapshot_magic[0]) or { return map_codec_err(err) }
+	w.write_u8(workflow_snapshot_magic[1]) or { return map_codec_err(err) }
+	w.write_u8(workflow_snapshot_magic[2]) or { return map_codec_err(err) }
+	w.write_u8(workflow_snapshot_magic[3]) or { return map_codec_err(err) }
+	w.write_u16_le(workflow_format_version) or { return map_codec_err(err) }
+
+	write_wf_str(mut w, r.run_id_str) or { return map_codec_err(err) }
+	write_wf_str(mut w, r.workflow_name_str) or { return map_codec_err(err) }
+	w.write_u32_le(r.schema_ver) or { return map_codec_err(err) }
+	w.write_u64_le(r.clock_domain_id) or { return map_codec_err(err) }
+	w.write_u64_le(r.clock_epoch_val) or { return map_codec_err(err) }
+	w.write_u64_le(r.last_observed_now_ns) or { return map_codec_err(err) }
+	w.write_u8(u8(r.status_val)) or { return map_codec_err(err) }
+	w.write_u64_le(r.next_timer_seq) or { return map_codec_err(err) }
+	w.write_u64_le(r.next_comp_seq) or { return map_codec_err(err) }
+	w.write_i32(i32(r.run_error_code)) or { return map_codec_err(err) }
+	w.write_length_prefixed(r.output_bytes) or { return map_codec_err(err) }
+
+	w.write_u32_le(u32(r.steps.len)) or { return map_codec_err(err) }
+	for i in 0 .. r.steps.len {
+		st := &r.steps[i]
+		write_wf_str(mut w, st.step_name) or { return map_codec_err(err) }
+		write_wf_str(mut w, st.idempotency_key) or { return map_codec_err(err) }
+		w.write_u8(u8(st.idempotency)) or { return map_codec_err(err) }
+		w.write_u64_le(st.effect_id) or { return map_codec_err(err) }
+		w.write_length_prefixed(st.input) or { return map_codec_err(err) }
+		w.write_u32_le(st.attempt) or { return map_codec_err(err) }
+		w.write_u8(u8(st.status)) or { return map_codec_err(err) }
+		w.write_i32(i32(st.error_code)) or { return map_codec_err(err) }
+		w.write_u64_le(st.rng_state) or { return map_codec_err(err) }
+		w.write_u64_le(st.next_retry_at_ns) or { return map_codec_err(err) }
+		w.write_length_prefixed(st.result_payload) or { return map_codec_err(err) }
+	}
+
+	w.write_u32_le(u32(r.timers.len)) or { return map_codec_err(err) }
+	for i in 0 .. r.timers.len {
+		tm := &r.timers[i]
+		write_wf_str(mut w, tm.timer_id) or { return map_codec_err(err) }
+		w.write_u64_le(tm.timer_seq) or { return map_codec_err(err) }
+		w.write_u64_le(tm.delay_ns) or { return map_codec_err(err) }
+		w.write_u64_le(tm.fire_at_ns) or { return map_codec_err(err) }
+		w.write_u8(u8(tm.status)) or { return map_codec_err(err) }
+	}
+
+	w.write_u32_le(u32(r.compensations.len)) or { return map_codec_err(err) }
+	for i in 0 .. r.compensations.len {
+		cp := &r.compensations[i]
+		w.write_u64_le(cp.comp_seq) or { return map_codec_err(err) }
+		write_wf_str(mut w, cp.idempotency_key) or { return map_codec_err(err) }
+		w.write_u8(u8(cp.idempotency)) or { return map_codec_err(err) }
+		write_wf_str(mut w, cp.target) or { return map_codec_err(err) }
+		w.write_length_prefixed(cp.payload) or { return map_codec_err(err) }
+		w.write_u8(u8(cp.status)) or { return map_codec_err(err) }
+		w.write_u32_le(cp.attempts) or { return map_codec_err(err) }
+		w.write_i32(i32(cp.error_code)) or { return map_codec_err(err) }
+	}
+
+	return w.written_len()
+}
+
+struct Wfs1Header {
+	magic_ok bool
+	version  u16
+}
+
+fn read_wfs1_header(mut r codec.Reader) !Wfs1Header {
+	m0 := r.read_u8()!
+	m1 := r.read_u8()!
+	m2 := r.read_u8()!
+	m3 := r.read_u8()!
+	ver := r.read_u16_le()!
+	return Wfs1Header{
+		magic_ok: m0 == workflow_snapshot_magic[0] && m1 == workflow_snapshot_magic[1]
+			&& m2 == workflow_snapshot_magic[2] && m3 == workflow_snapshot_magic[3]
+		version:  ver
+	}
+}
+
+fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, mut se StepEntry) ! {
+	se.step_name = read_wf_str_owned(mut r, cfg.max_id_bytes) or { return map_codec_err(err) }
+	se.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+		return map_codec_err(err)
+	}
+	idem_raw := r.read_u8() or { return map_codec_err(err) }
+	se.idempotency = decode_step_idempotency(idem_raw)!
+	se.effect_id = r.read_u64_le() or { return map_codec_err(err) }
+	se.input = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or { return map_codec_err(err) }
+	se.attempt = r.read_u32_le() or { return map_codec_err(err) }
+	rs_raw := r.read_u8() or { return map_codec_err(err) }
+	se.status = decode_receipt_status(rs_raw)!
+	se.error_code = int(r.read_i32() or { return map_codec_err(err) })
+	se.rng_state = r.read_u64_le() or { return map_codec_err(err) }
+	se.has_rng_state = (se.status == .failed_retryable)
+	se.next_retry_at_ns = r.read_u64_le() or { return map_codec_err(err) }
+	se.result_payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+		return map_codec_err(err)
+	}
+	if se.step_name == '' || se.idempotency_key == '' || se.attempt == 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 step entry')
+	}
+}
+
+fn decode_wfs1_step(mut r codec.Reader, cfg RunConfig) !StepEntry {
+	mut se := StepEntry{}
+	decode_wfs1_step_body(mut r, cfg, mut se) or {
+		se.destroy()
+		return err
+	}
+	return se
+}
+
+fn decode_wfs1_timer_body(mut r codec.Reader, cfg RunConfig, mut te TimerEntry) ! {
+	te.timer_id = read_wf_str_owned(mut r, cfg.max_id_bytes) or { return map_codec_err(err) }
+	te.timer_seq = r.read_u64_le() or { return map_codec_err(err) }
+	te.delay_ns = r.read_u64_le() or { return map_codec_err(err) }
+	te.fire_at_ns = r.read_u64_le() or { return map_codec_err(err) }
+	ts_raw := r.read_u8() or { return map_codec_err(err) }
+	te.status = decode_timer_status(ts_raw)!
+	if te.timer_id == '' || te.timer_seq == 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 timer entry')
+	}
+}
+
+fn decode_wfs1_timer(mut r codec.Reader, cfg RunConfig) !TimerEntry {
+	mut te := TimerEntry{}
+	decode_wfs1_timer_body(mut r, cfg, mut te) or {
+		te.destroy()
+		return err
+	}
+	return te
+}
+
+fn decode_wfs1_comp_body(mut r codec.Reader, cfg RunConfig, mut ce CompEntry) ! {
+	ce.comp_seq = r.read_u64_le() or { return map_codec_err(err) }
+	ce.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+		return map_codec_err(err)
+	}
+	idem_raw := r.read_u8() or { return map_codec_err(err) }
+	ce.idempotency = decode_step_idempotency(idem_raw)!
+	ce.target = read_wf_str_owned(mut r, cfg.max_id_bytes) or { return map_codec_err(err) }
+	ce.payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+		return map_codec_err(err)
+	}
+	cs_raw := r.read_u8() or { return map_codec_err(err) }
+	ce.status = decode_comp_status(cs_raw)!
+	ce.attempts = r.read_u32_le() or { return map_codec_err(err) }
+	ce.error_code = int(r.read_i32() or { return map_codec_err(err) })
+	if ce.comp_seq == 0 || ce.idempotency_key == '' || ce.target == '' {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 comp entry')
+	}
+}
+
+fn decode_wfs1_comp(mut r codec.Reader, cfg RunConfig) !CompEntry {
+	mut ce := CompEntry{}
+	decode_wfs1_comp_body(mut r, cfg, mut ce) or {
+		ce.destroy()
+		return err
+	}
+	return ce
+}
+
+fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot) ! {
+	snap.run_id = read_wf_str_owned(mut r, cfg.max_id_bytes) or { return map_codec_err(err) }
+	snap.workflow_name = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
+		return map_codec_err(err)
+	}
+	snap.schema_version = r.read_u32_le() or { return map_codec_err(err) }
+	snap.clock_domain_id = r.read_u64_le() or { return map_codec_err(err) }
+	snap.clock_epoch = r.read_u64_le() or { return map_codec_err(err) }
+	snap.last_observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
+	st_raw := r.read_u8() or { return map_codec_err(err) }
+	snap.status = decode_run_status(st_raw)!
+	snap.next_timer_seq = r.read_u64_le() or { return map_codec_err(err) }
+	snap.next_comp_seq = r.read_u64_le() or { return map_codec_err(err) }
+	snap.run_error_code = r.read_i32() or { return map_codec_err(err) }
+	snap.output = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
+		return map_codec_err(err)
+	}
+	if snap.run_id == '' || snap.workflow_name == '' || snap.schema_version == 0
+		|| snap.clock_epoch == 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 header fields')
+	}
+
+	step_count := r.read_u32_le() or { return map_codec_err(err) }
+	if step_count > u32(cfg.max_steps) {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 step count exceeds max_steps')
+	}
+	snap.steps = []StepEntry{cap: int(step_count)}
+	for _ in 0 .. int(step_count) {
+		snap.steps << decode_wfs1_step(mut r, cfg)!
+		last_idx := snap.steps.len - 1
+		for prev in 0 .. last_idx {
+			if snap.steps[prev].idempotency_key == snap.steps[last_idx].idempotency_key {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate step key in WFS1')
+			}
+		}
+	}
+
+	timer_count := r.read_u32_le() or { return map_codec_err(err) }
+	if timer_count > u32(cfg.max_timers) {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 timer count exceeds max_timers')
+	}
+	snap.timers = []TimerEntry{cap: int(timer_count)}
+	mut max_timer_seq := u64(0)
+	for _ in 0 .. int(timer_count) {
+		snap.timers << decode_wfs1_timer(mut r, cfg)!
+		last_idx := snap.timers.len - 1
+		if snap.timers[last_idx].timer_seq > max_timer_seq {
+			max_timer_seq = snap.timers[last_idx].timer_seq
+		}
+		for prev in 0 .. last_idx {
+			if snap.timers[prev].timer_id == snap.timers[last_idx].timer_id
+				|| snap.timers[prev].timer_seq == snap.timers[last_idx].timer_seq {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate timer id or seq in WFS1')
+			}
+		}
+	}
+	if snap.next_timer_seq <= max_timer_seq {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid next_timer_seq in WFS1')
+	}
+
+	comp_count := r.read_u32_le() or { return map_codec_err(err) }
+	if comp_count > u32(cfg.max_compensations) {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 comp count exceeds max_compensations')
+	}
+	snap.compensations = []CompEntry{cap: int(comp_count)}
+	mut max_comp_seq := u64(0)
+	for _ in 0 .. int(comp_count) {
+		snap.compensations << decode_wfs1_comp(mut r, cfg)!
+		last_idx := snap.compensations.len - 1
+		if snap.compensations[last_idx].comp_seq > max_comp_seq {
+			max_comp_seq = snap.compensations[last_idx].comp_seq
+		}
+		for prev in 0 .. last_idx {
+			if snap.compensations[prev].idempotency_key == snap.compensations[last_idx].idempotency_key
+				|| snap.compensations[prev].comp_seq == snap.compensations[last_idx].comp_seq {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate comp key or seq in WFS1')
+			}
+		}
+	}
+	if snap.next_comp_seq <= max_comp_seq {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid next_comp_seq in WFS1')
+	}
+
+	if r.remaining() != 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'trailing bytes in WFS1 snapshot')
+	}
+}
+
+fn decode_wfs1(raw []u8, cfg RunConfig) !WfSnapshot {
+	lim := workflow_codec_limits(cfg)!
+	mut r := codec.new_reader(raw, .little, lim) or { return map_codec_err(err) }
+	hdr := read_wfs1_header(mut r) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_history, .corrupt, 'truncated WFS1 header')
+	}
+	if !hdr.magic_ok || hdr.version != workflow_format_version {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 header')
+	}
+	mut snap := WfSnapshot{}
+	decode_wfs1_body(mut r, cfg, mut snap) or {
+		snap.destroy()
+		return err
+	}
+	return snap
 }
