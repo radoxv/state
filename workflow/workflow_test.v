@@ -936,7 +936,7 @@ fn test_non_destructive_resume_file_and_corrupt_wfj1_wfs1() ! {
 	}
 	mono := clk.monotonic_source()!
 	if !os.exists('.build') {
-		os.mkdir('.build')!
+		os.mkdir_all('.build')!
 	}
 	empty_path := '.build/wf_empty_test.jrn'
 	if os.exists(empty_path) {
@@ -944,7 +944,7 @@ fn test_non_destructive_resume_file_and_corrupt_wfj1_wfs1() ! {
 	}
 	defer {
 		if os.exists(empty_path) {
-			os.rm(empty_path) or {}
+			os.rm(empty_path) or { errors.destroy_error(err) }
 		}
 	}
 	mut ef := os.open_file(empty_path, 'wb')!
@@ -1015,4 +1015,72 @@ fn test_non_destructive_resume_file_and_corrupt_wfj1_wfs1() ! {
 		assert errors.code_of(err) == err_corrupt_history
 		errors.destroy_error(err)
 	}
+}
+
+fn comp_regress_clock(mut ctx bctx.Context, _ string, _ string, _ []u8, ud voidptr) ! {
+	ctx.check()!
+	unsafe {
+		mut p := &u64(ud)
+		*p = 500
+	}
+}
+
+fn comp_fail_always(mut ctx bctx.Context, _ string, _ string, _ []u8, _ voidptr) ! {
+	ctx.check()!
+	return errors.new_literal(err_step_failed, .unavailable, 'comp handler boom')
+}
+
+fn test_compensate_post_handler_clock_regression_and_dedup_fault() ! {
+	mut now_val := u64(2000)
+	mono := bctx.new_monotonic_source(regressed_now_cb, &now_val, 88)!
+	mut ctx := bctx.background()
+
+	// 1. Clock regression inside compensation handler fails err_clock_mismatch (70118)
+	// before writing any regressed timestamp and marks run awaiting reconciliation.
+	mut r1 := start_memory(make_test_cfg(mono, .mark_uncertain))!
+	defer {
+		r1.destroy()
+	}
+	r1.register_compensation(mut ctx, CompensationSpec{
+		idempotency_key: 'c-reg'
+		idempotency:     .deduplicated_key
+		target:          'undo'
+		payload:         []u8{}
+	})!
+	seq_before := r1.journal_last_seq()
+	if _ := r1.compensate(mut ctx, comp_regress_clock, voidptr(&now_val)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_clock_mismatch
+		errors.destroy_error(err)
+	}
+	// Only comp_dispatched was appended (no regressed comp_completed).
+	assert r1.journal_last_seq() == seq_before + 1
+	assert r1.status() == .awaiting_reconciliation
+
+	// 2. Under .retry_if_deduplicated with deduplicated compensation, a write fault on
+	// comp_failed keeps status .compensating (symmetric with comp_completed & replay).
+	now_val = 2000
+	mut r2 := start_memory(make_test_cfg(mono, .retry_if_deduplicated))!
+	defer {
+		r2.destroy()
+	}
+	r2.register_compensation(mut ctx, CompensationSpec{
+		idempotency_key: 'c-dedup-fail'
+		idempotency:     .deduplicated_key
+		target:          'undo'
+		payload:         []u8{}
+	})!
+	r2.set_journal_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 2
+	})!
+	if _ := r2.compensate(mut ctx, comp_fail_always, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert r2.status() == .compensating
 }

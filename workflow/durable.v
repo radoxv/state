@@ -414,6 +414,14 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 		if _ := handler(mut ctx, r.compensations[idx].idempotency_key, r.compensations[idx].target,
 			r.compensations[idx].payload, user_data) {
 			after_now := r.clock.now_ns()
+			if after_now < r.last_observed_now_ns {
+				r.compensations[idx].status = .uncertain
+				if r.compensations[idx].idempotency == .non_idempotent
+					|| r.uncertain_policy == .mark_uncertain {
+					r.status_val = .awaiting_reconciliation
+				}
+				return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+			}
 			comp_rec := WfRecord{
 				kind:            .comp_completed
 				idempotency_key: r.compensations[idx].idempotency_key
@@ -436,6 +444,14 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 			cb_code := errors.code_of(err)
 			errors.destroy_error(err)
 			after_now := r.clock.now_ns()
+			if after_now < r.last_observed_now_ns {
+				r.compensations[idx].status = .uncertain
+				if r.compensations[idx].idempotency == .non_idempotent
+					|| r.uncertain_policy == .mark_uncertain {
+					r.status_val = .awaiting_reconciliation
+				}
+				return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+			}
 			fail_rec := WfRecord{
 				kind:            .comp_failed
 				idempotency_key: r.compensations[idx].idempotency_key
@@ -445,7 +461,10 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 			}
 			_ = r.append_wf_record(fail_rec) or {
 				r.compensations[idx].status = .uncertain
-				r.status_val = .awaiting_reconciliation
+				if r.compensations[idx].idempotency == .non_idempotent
+					|| r.uncertain_policy == .mark_uncertain {
+					r.status_val = .awaiting_reconciliation
+				}
 				return err
 			}
 			r.last_observed_now_ns = after_now
@@ -455,6 +474,9 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 		}
 	}
 	end_now := r.clock.now_ns()
+	if end_now < r.last_observed_now_ns {
+		return errors.new_literal(err_clock_mismatch, .conflict, 'workflow clock regressed')
+	}
 	done_rec := WfRecord{
 		kind:            .run_compensated
 		observed_now_ns: end_now
@@ -504,5 +526,9 @@ pub fn (mut r Run) compact() !u64 {
 	if r.last_checkpoint_seq == 0 {
 		return errors.new_literal(err_invalid_state, .conflict, 'cannot compact workflow without checkpoint')
 	}
-	return r.j.compact_before(r.last_checkpoint_seq + 1) or { return map_journal_err(err) }
+	floor_seq := memory.checked_add_u64(r.last_checkpoint_seq, 1) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'compact sequence overflow')
+	}
+	return r.j.compact_before(floor_seq) or { return map_journal_err(err) }
 }
