@@ -936,7 +936,7 @@ fn test_non_destructive_resume_file_and_corrupt_wfj1_wfs1() ! {
 	}
 	mono := clk.monotonic_source()!
 	if !os.exists('.build') {
-		os.mkdir_all('.build')!
+		os.mkdir('.build')!
 	}
 	empty_path := '.build/wf_empty_test.jrn'
 	if os.exists(empty_path) {
