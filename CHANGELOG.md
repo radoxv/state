@@ -4,7 +4,29 @@ All notable changes to `radoxv/state` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- No unreleased changes since `0.1.1`.
+
+## 0.1.1
+
+- Replace linear ID scans in `state.ReceiptLedger` (`get`, `contains`, `record`,
+  `reconcile`) with an exact open-addressing hash index (FNV-1a with SplitMix64
+  avalanche finalizer, cached 64-bit hashes, overflow-checked power-of-2 growth
+  bounded at 70% load, and tombstone-free backward-shift deletion with
+  index-shift adjustment preserving first-terminal eviction order), rebuilt via
+  `ReceiptLedger.record()` during `workflow.Run.rebuild_receipts()` while
+  preserving bit-for-bit duplicate, limit, error-atomicity, and idempotent
+  `-gc none` `destroy()` semantics.
+- Clear prior `StepEntry.result_payload` on retry dispatch in both live
+  execution and journal replay in `state.workflow` so reconciled
+  `.failed_retryable` receipts stay byte-identical across live execution and
+  journal reopen.
+- Add differential linear-scan oracle tests, forced hash-collision,
+  representability-boundary, and wrap-around deletion tests, plus file-backed
+  journal recovery/retry parity tests.
+- Update CI dependency pins (`base@v0.2.4`, `collections@v0.2.0`,
+  `memory@v0.2.0`, `kernels@v0.3.0`, `codec@v0.2.0`, `tasks@v0.2.0`,
+  `storage@v0.1.5`) and enable DRIFT release evidence attestation
+  (`attach_drift_evidence: true`) in `.github/workflows/release.yml`.
 
 ## 0.1.0
 

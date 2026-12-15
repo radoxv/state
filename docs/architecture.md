@@ -74,7 +74,7 @@ External runtime dependencies (zero cycles):
 | Relation kind | Modules / artifacts | Enters runtime DAG? |
 |---|---|---|
 | `runtime_import` | Layer 0 `state` (direct: `base.errors`, `memory`) and Layer 1 `state.workflow` (direct: `state`, `base.{errors,context,resources}`, `memory`, `codec`, `storage.{pages,journal}`, `tasks.resilience`, `os` for non-destructive file preflight) | Yes |
-| `test_import` | `state_test.v`, `state_laws_test.v`, `workflow/workflow_test.v`, `workflow/workflow_laws_test.v` (also use `base.clock`, `os`, `time` for virtual time and temp file recovery tests) | No (test build only) |
+| `test_import` | `state_test.v`, `state_laws_test.v`, `receipt_index_test.v`, `workflow/workflow_test.v`, `workflow/workflow_laws_test.v` (also use `base.clock`, `os`, `time` for virtual time and temp file recovery tests) | No (test build only) |
 | `tool` | `tools/*.py`, `vlint`, `drift`, `tools/drift/bridges/drift_v` | No |
 | `concept` | Downstream V6 consumers (`syncdata`, `simulation`, `spec`, `ui`, `ai.runs`, `agents`, `iot.twin`, `robotics.tasks`) | No |
 

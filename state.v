@@ -9,7 +9,7 @@ import base.errors
 import memory
 
 // version matches v.mod.
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 
 // Local stable error codes for module state (70000..70099).
 pub const err_invalid_config = 70001
