@@ -736,6 +736,12 @@ fn (mut r Run) apply_replayed_record(rec WfRecord, mut id ReplayIdentity) ! {
 					|| !bytes_equal_wf(r.steps[idx].input, rec.input) {
 					return errors.new_literal(err_corrupt_history, .corrupt, 'corrupt step dispatch mismatch')
 				}
+				unsafe {
+					if r.steps[idx].result_payload.cap > 0 {
+						r.steps[idx].result_payload.free()
+					}
+				}
+				r.steps[idx].result_payload = []u8{}
 				r.steps[idx].attempt = rec.attempt
 				r.steps[idx].status = .pending
 			} else {
@@ -1531,6 +1537,12 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 			r.receipts.reconcile(spec.idempotency_key, .failed_retryable, r.steps[idx].attempt,
 				r.steps[idx].error_code, empty_p) or { return map_receipt_err(err) }
 		}
+		unsafe {
+			if r.steps[idx].result_payload.cap > 0 {
+				r.steps[idx].result_payload.free()
+			}
+		}
+		r.steps[idx].result_payload = []u8{}
 		r.steps[idx].attempt = next_attempt
 		r.steps[idx].status = .pending
 		empty_p := []u8{}

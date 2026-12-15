@@ -8,6 +8,7 @@ import state
 import storage.journal
 import storage.pages
 import tasks.resilience
+import os
 
 fn law_splitmix64(x u64) u64 {
 	mut z := x + u64(0x9e3779b97f4a7c15)
@@ -658,4 +659,297 @@ fn test_law_wfs1_checkpoint_compaction_equivalence() ! {
 			errors.destroy_error(err)
 		}
 	}
+}
+
+struct RebuildRetryState {
+mut:
+	calls       int
+	fail_before bool
+}
+
+fn rebuild_retry_step_fn(mut ctx bctx.Context, att StepAttempt, ud voidptr) !StepResult {
+	ctx.check()!
+	mut st := unsafe { &RebuildRetryState(ud) }
+	st.calls++
+	if st.fail_before && att.idempotency_key == 'step-retry' && att.attempt == 1 {
+		return errors.new_literal(503, .unavailable, 'transient retryable error')
+	}
+	if att.idempotency_key == 'step-reconcile-retry' && att.attempt == 2 {
+		return errors.new_literal(503, .unavailable, 'post-reconcile retryable error')
+	}
+	return step_result_from_bytes(att.input)
+}
+
+fn fmt_rec_step_key(i int) string {
+	return 'rec-step-${i:02d}'
+}
+
+fn fmt_rebuild_test_path(tmp_dir string, pid int) string {
+	return '${tmp_dir}${os.path_separator}radoxv_state_receipt_rebuild_${pid}.wfj'
+}
+
+fn test_law_receipt_index_rebuild_compaction_and_retry_after_reopen() ! {
+	// File-backed recovery in os.temp_dir() verifying deterministic receipt index
+	// rebuild across WFS1 checkpoint + compaction + tail records + post-reopen retry
+	// + reconciled retryable payload parity across reopen.
+	tmp_dir := os.temp_dir()
+	defer {
+		unsafe {
+			tmp_dir.free()
+		}
+	}
+	path := fmt_rebuild_test_path(tmp_dir, os.getpid())
+	if os.exists(path) {
+		os.rm(path) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(path) {
+			os.rm(path) or { errors.destroy_error(err) }
+		}
+		unsafe {
+			path.free()
+		}
+	}
+
+	mut clk := clock.new_manual_clock(clock.now_utc(), 1000)!
+	defer {
+		clk.destroy()
+	}
+	mono := clk.monotonic_source()!
+	cfg := RunConfig{
+		run_id:            'rebuild-run-1'
+		workflow_name:     'rebuild-wf'
+		schema_version:    1
+		clock_epoch:       1
+		uncertain_policy:  .mark_uncertain
+		clock:             mono
+		journal:           journal.JournalConfig{
+			durability:       .buffered_write
+			checksum:         .crc32c
+			recovery:         .strict_fail
+			max_record_bytes: 32768
+			max_total_bytes:  262144
+		}
+		max_steps:         64
+		max_timers:        8
+		max_compensations: 8
+		max_id_bytes:      64
+		max_payload_bytes: 64
+	}
+
+	mut r := start_file(path, cfg)!
+	defer {
+		r.destroy()
+	}
+	mut ctx := bctx.background()
+	mut st := RebuildRetryState{
+		fail_before: true
+	}
+	mut keys := []string{cap: 36}
+	for i in 0 .. 36 {
+		keys << fmt_rec_step_key(i)
+	}
+	defer {
+		unsafe {
+			keys.free()
+		}
+	}
+	mut inp := []u8{len: 4, cap: 4}
+	inp[0] = 0x41
+	inp[1] = 0x42
+	inp[2] = 0x43
+	inp[3] = 0x44
+	defer {
+		unsafe {
+			inp.free()
+		}
+	}
+
+	// Execute 30 steps before checkpoint+compact (crosses hash index growth 8 -> 16 -> 32 -> 64).
+	for i in 0 .. 30 {
+		mut o := r.execute_step(mut ctx, StepSpec{
+			step_name:       's'
+			idempotency_key: keys[i]
+			idempotency:     .deduplicated_key
+			effect_id:       u64(i + 1)
+			input:           inp
+			retry_match:     .never_retry
+		}, rebuild_retry_step_fn, voidptr(&st))!
+		assert !o.replayed && o.disposition == .executed
+		o.destroy()
+	}
+	assert st.calls == 30
+
+	_ = r.checkpoint()!
+	_ = r.compact()!
+
+	// Execute 6 tail steps after compaction, plus 1 retryable failure step.
+	for i in 30 .. 36 {
+		mut o := r.execute_step(mut ctx, StepSpec{
+			step_name:       's'
+			idempotency_key: keys[i]
+			idempotency:     .deduplicated_key
+			effect_id:       u64(i + 1)
+			input:           inp
+			retry_match:     .never_retry
+		}, rebuild_retry_step_fn, voidptr(&st))!
+		assert !o.replayed && o.disposition == .executed
+		o.destroy()
+	}
+	retry_pol := resilience.RetryPolicy{
+		max_attempts:  3
+		base_delay_ns: 100
+		max_delay_ns:  1000
+		backoff:       .fixed
+		jitter:        .none
+		seed:          1
+		idempotency:   .deduplicated_key
+		clock:         mono
+		poll_step:     10
+	}
+	mut o_fail := r.execute_step(mut ctx, StepSpec{
+		step_name:       'retry-op'
+		idempotency_key: 'step-retry'
+		idempotency:     .deduplicated_key
+		effect_id:       500
+		input:           inp
+		retry:           retry_pol
+		retry_match:     .retry_transient_categories
+	}, rebuild_retry_step_fn, voidptr(&st))!
+	assert o_fail.disposition == .scheduled_retry
+	o_fail.destroy()
+	assert st.calls == 37
+	r.sync()!
+	r.close()!
+	r.destroy()
+
+	// Reopen from file (triggers rebuild_receipts() across compacted WFS1 + tail WFJ1).
+	mut r2 := resume_file(path, cfg)!
+	defer {
+		r2.destroy()
+	}
+	for i in 0 .. 36 {
+		rv := r2.step_receipt(keys[i]) or {
+			assert false
+			return
+		}
+		assert rv.effect_id == u64(i + 1)
+		assert rv.status == .succeeded
+		assert rv.attempt == 1
+		assert rv.result_payload == inp
+		// Replaying every succeeded step must execute 0 extra StepFn calls.
+		mut rep := r2.execute_step(mut ctx, StepSpec{
+			step_name:       's'
+			idempotency_key: keys[i]
+			idempotency:     .deduplicated_key
+			effect_id:       u64(i + 1)
+			input:           inp
+			retry_match:     .never_retry
+		}, rebuild_retry_step_fn, voidptr(&st))!
+		assert rep.replayed && rep.disposition == .replayed
+		rep.destroy()
+	}
+	assert st.calls == 37
+	if _ := r2.step_receipt('absent-key') {
+		assert false
+	}
+
+	// Advance clock past backoff timer and retry 'step-retry' after reopen:
+	// must invoke StepFn exactly once (calls: 37 -> 38) and update indexed receipt to attempt 2.
+	clk.advance(500)!
+	mut pr := r2.poll_timers(mut ctx)!
+	pr.destroy()
+	st.fail_before = false
+	mut o_retry := r2.execute_step(mut ctx, StepSpec{
+		step_name:       'retry-op'
+		idempotency_key: 'step-retry'
+		idempotency:     .deduplicated_key
+		effect_id:       500
+		input:           inp
+		retry:           retry_pol
+		retry_match:     .retry_transient_categories
+	}, rebuild_retry_step_fn, voidptr(&st))!
+	assert !o_retry.replayed && o_retry.disposition == .executed && o_retry.attempt == 2
+	o_retry.destroy()
+	assert st.calls == 38
+
+	rv_retry := r2.step_receipt('step-retry') or {
+		assert false
+		return
+	}
+	assert rv_retry.status == .succeeded && rv_retry.attempt == 2 && rv_retry.effect_id == 500
+
+	// Reconciled .failed_retryable with non-empty payload -> retry fails -> reopen must keep
+	// exact byte-for-byte parity between live step_receipt and journal-rebuilt step_receipt.
+	r2.set_journal_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 2
+	})!
+	if mut o_unc := r2.execute_step(mut ctx, StepSpec{
+		step_name:       'reconcile-op'
+		idempotency_key: 'step-reconcile-retry'
+		idempotency:     .deduplicated_key
+		effect_id:       600
+		input:           inp
+		retry:           retry_pol
+		retry_match:     .retry_transient_categories
+	}, rebuild_retry_step_fn, voidptr(&st)) {
+		o_unc.destroy()
+		assert false
+	} else {
+		errors.destroy_error(err)
+	}
+	r2.clear_journal_fault()
+	assert st.calls == 39
+
+	mut stale_p := []u8{len: 2, cap: 2}
+	stale_p[0] = 0xde
+	stale_p[1] = 0xad
+	defer {
+		unsafe {
+			stale_p.free()
+		}
+	}
+	r2.reconcile_step(mut ctx, 'step-reconcile-retry', .failed_retryable, 503, stale_p)!
+	mut o_rf := r2.execute_step(mut ctx, StepSpec{
+		step_name:       'reconcile-op'
+		idempotency_key: 'step-reconcile-retry'
+		idempotency:     .deduplicated_key
+		effect_id:       600
+		input:           inp
+		retry:           retry_pol
+		retry_match:     .retry_transient_categories
+	}, rebuild_retry_step_fn, voidptr(&st))!
+	assert o_rf.disposition == .scheduled_retry && o_rf.attempt == 2
+	o_rf.destroy()
+	assert st.calls == 40
+
+	live_rv := r2.step_receipt('step-reconcile-retry') or {
+		assert false
+		return
+	}
+	assert live_rv.status == .failed_retryable && live_rv.attempt == 2
+		&& live_rv.result_payload.len == 0
+	live_eff := live_rv.effect_id
+	live_att := live_rv.attempt
+	live_st := live_rv.status
+	live_ec := live_rv.error_code
+	r2.sync()!
+	r2.close()!
+	r2.destroy()
+
+	mut r3 := resume_file(path, cfg)!
+	defer {
+		r3.destroy()
+	}
+	rebuilt_rv := r3.step_receipt('step-reconcile-retry') or {
+		assert false
+		return
+	}
+	assert rebuilt_rv.effect_id == live_eff
+	assert rebuilt_rv.attempt == live_att
+	assert rebuilt_rv.status == live_st
+	assert rebuilt_rv.error_code == live_ec
+	assert rebuilt_rv.result_payload.len == 0
 }

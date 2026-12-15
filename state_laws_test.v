@@ -945,3 +945,564 @@ fn test_law_state_atomicity_overflow_and_replay_dedup_order() ! {
 	assert m.has_seen_event('seq-4')
 	assert m.has_seen_event('seq-5')
 }
+
+struct RefReceiptEntry {
+mut:
+	key        string
+	effect_id  u64
+	attempt    u32
+	status     state.ReceiptStatus
+	error_code int
+	payload    []u8
+}
+
+// Independent flat linear-scan oracle for ReceiptLedger (zero hashing, zero shared code).
+struct RefReceiptOracle {
+	max_entries       int
+	max_id_bytes      int
+	max_payload_bytes int
+	evict_oldest      bool
+mut:
+	entries     []RefReceiptEntry
+	evict_count u64
+}
+
+fn new_ref_receipt_oracle(cfg state.ReceiptLedgerConfig) RefReceiptOracle {
+	return RefReceiptOracle{
+		max_entries:       cfg.max_entries
+		max_id_bytes:      cfg.max_id_bytes
+		max_payload_bytes: cfg.max_payload_bytes
+		evict_oldest:      cfg.capacity_policy == .evict_oldest
+		entries:           []RefReceiptEntry{cap: cfg.max_entries}
+	}
+}
+
+fn (mut o RefReceiptOracle) destroy() {
+	for i in 0 .. o.entries.len {
+		unsafe {
+			if o.entries[i].key.len > 0 {
+				o.entries[i].key.free()
+			}
+			if o.entries[i].payload.cap > 0 {
+				o.entries[i].payload.free()
+			}
+		}
+	}
+	unsafe {
+		if o.entries.cap > 0 {
+			o.entries.free()
+		}
+	}
+	o.entries = []RefReceiptEntry{}
+}
+
+fn ref_clone_bytes(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut dst := []u8{len: src.len, cap: src.len}
+	for i in 0 .. src.len {
+		dst[i] = src[i]
+	}
+	return dst
+}
+
+fn ref_bytes_eq(a []u8, b []u8) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn (o &RefReceiptOracle) find(key string) int {
+	for i in 0 .. o.entries.len {
+		if o.entries[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (mut o RefReceiptOracle) record(spec state.ReceiptSpec) (int, state.RecordOutcome) {
+	if spec.idempotency_key == '' || spec.idempotency_key.len > o.max_id_bytes || spec.attempt == 0
+		|| spec.status == .unset {
+		return state.err_receipt_conflict, .unset
+	}
+	if spec.result_payload.len > o.max_payload_bytes {
+		return state.err_limit_exceeded, .unset
+	}
+	idx := o.find(spec.idempotency_key)
+	if idx >= 0 {
+		if spec.effect_id != o.entries[idx].effect_id {
+			return state.err_receipt_conflict, .unset
+		}
+		if o.entries[idx].status.is_terminal() {
+			if spec.status == o.entries[idx].status && spec.attempt == o.entries[idx].attempt
+				&& spec.error_code == o.entries[idx].error_code
+				&& ref_bytes_eq(spec.result_payload, o.entries[idx].payload) {
+				return 0, .idempotent_hit
+			}
+			return state.err_receipt_conflict, .unset
+		}
+		if o.entries[idx].status == .uncertain {
+			return state.err_receipt_conflict, .unset
+		}
+		if o.entries[idx].status == .pending {
+			if spec.status == .pending || spec.attempt != o.entries[idx].attempt {
+				return state.err_receipt_conflict, .unset
+			}
+			np := ref_clone_bytes(spec.result_payload)
+			unsafe {
+				if o.entries[idx].payload.cap > 0 {
+					o.entries[idx].payload.free()
+				}
+			}
+			o.entries[idx].payload = np
+			o.entries[idx].status = spec.status
+			o.entries[idx].error_code = spec.error_code
+			return 0, .recorded
+		}
+		if o.entries[idx].attempt == max_u32 {
+			return state.err_overflow, .unset
+		}
+		if spec.attempt != o.entries[idx].attempt + 1 {
+			return state.err_receipt_conflict, .unset
+		}
+		np := ref_clone_bytes(spec.result_payload)
+		unsafe {
+			if o.entries[idx].payload.cap > 0 {
+				o.entries[idx].payload.free()
+			}
+		}
+		o.entries[idx].payload = np
+		o.entries[idx].attempt = spec.attempt
+		o.entries[idx].status = spec.status
+		o.entries[idx].error_code = spec.error_code
+		return 0, .recorded
+	}
+	mut victim := -1
+	if o.entries.len >= o.max_entries {
+		if !o.evict_oldest {
+			return state.err_limit_exceeded, .unset
+		}
+		for i in 0 .. o.entries.len {
+			if o.entries[i].status.is_terminal() {
+				victim = i
+				break
+			}
+		}
+		if victim < 0 {
+			return state.err_limit_exceeded, .unset
+		}
+	}
+	nk := spec.idempotency_key.clone()
+	np := ref_clone_bytes(spec.result_payload)
+	if victim >= 0 {
+		unsafe {
+			if o.entries[victim].key.len > 0 {
+				o.entries[victim].key.free()
+			}
+			if o.entries[victim].payload.cap > 0 {
+				o.entries[victim].payload.free()
+			}
+		}
+		for j := victim; j + 1 < o.entries.len; j++ {
+			o.entries[j] = o.entries[j + 1]
+		}
+		o.entries.trim(o.entries.len - 1)
+		o.evict_count++
+	}
+	o.entries << RefReceiptEntry{
+		key:        nk
+		effect_id:  spec.effect_id
+		attempt:    spec.attempt
+		status:     spec.status
+		error_code: spec.error_code
+		payload:    np
+	}
+	return 0, .recorded
+}
+
+fn (mut o RefReceiptOracle) reconcile(key string, resolved state.ReceiptStatus, attempt u32, error_code int, payload []u8) int {
+	if key == '' || key.len > o.max_id_bytes {
+		return state.err_receipt_conflict
+	}
+	if payload.len > o.max_payload_bytes {
+		return state.err_limit_exceeded
+	}
+	idx := o.find(key)
+	if idx < 0 {
+		return state.err_receipt_not_found
+	}
+	if o.entries[idx].status != .uncertain {
+		return state.err_receipt_conflict
+	}
+	if resolved != .succeeded && resolved != .failed_permanent && resolved != .failed_retryable {
+		return state.err_receipt_conflict
+	}
+	if attempt < o.entries[idx].attempt {
+		return state.err_receipt_conflict
+	}
+	np := ref_clone_bytes(payload)
+	unsafe {
+		if o.entries[idx].payload.cap > 0 {
+			o.entries[idx].payload.free()
+		}
+	}
+	o.entries[idx].payload = np
+	o.entries[idx].status = resolved
+	o.entries[idx].attempt = attempt
+	o.entries[idx].error_code = error_code
+	return 0
+}
+
+fn pick_receipt_status(v int) state.ReceiptStatus {
+	return match v {
+		0 { .unset }
+		1 { .pending }
+		2 { .succeeded }
+		3 { .failed_retryable }
+		4 { .failed_permanent }
+		else { .uncertain }
+	}
+}
+
+fn fmt_rk_key(i int) string {
+	return 'rk-${i}'
+}
+
+fn log_receipt_oracle_fail(msg string, k string, seed u64, step_i int) {
+	eprintln('${msg} key=${k} seed=${seed} step=${step_i}')
+}
+
+fn assert_receipt_oracle_parity(l &state.ReceiptLedger, o &RefReceiptOracle, universe []string, seed u64, step_i int) {
+	if l.len() != o.entries.len || l.evictions() != o.evict_count {
+		eprintln('receipt oracle len/evict mismatch seed=${seed} step=${step_i}')
+		assert false
+	}
+	for u in 0 .. universe.len {
+		k := universe[u]
+		ref_idx := o.find(k)
+		got_contains := l.contains(k)
+		if ref_idx < 0 {
+			if got_contains {
+				log_receipt_oracle_fail('receipt oracle unexpected', k, seed, step_i)
+				assert false
+			}
+			if _ := l.get(k) {
+				assert false
+			}
+		} else {
+			if !got_contains {
+				log_receipt_oracle_fail('receipt oracle missing', k, seed, step_i)
+				assert false
+			}
+			v := l.get(k) or {
+				assert false
+				return
+			}
+			ref_e := &o.entries[ref_idx]
+			if v.idempotency_key != ref_e.key || v.effect_id != ref_e.effect_id
+				|| v.attempt != ref_e.attempt || v.status != ref_e.status
+				|| v.error_code != ref_e.error_code
+				|| !ref_bytes_eq(v.result_payload, ref_e.payload) {
+				log_receipt_oracle_fail('receipt oracle view mismatch', k, seed, step_i)
+				assert false
+			}
+		}
+	}
+}
+
+fn run_receipt_oracle_step(mut l state.ReceiptLedger, mut o RefReceiptOracle, mut rng LcgRng, universe []string, seed u64, step_i int) ! {
+	op := rng.next_int(12)
+	k_idx := rng.next_int(universe.len)
+	key := universe[k_idx]
+
+	mut p_len := rng.next_int(5)
+	if op == 11 {
+		p_len = 20 // exceeds max_payload_bytes=16
+	}
+	mut p := []u8{len: p_len, cap: p_len}
+	for b in 0 .. p_len {
+		p[b] = u8((step_i + b * 17 + k_idx) & 0xff)
+	}
+	defer {
+		unsafe {
+			if p.cap > 0 {
+				p.free()
+			}
+		}
+	}
+
+	if op <= 7 {
+		// record() path: mix fresh inserts, valid transitions, idempotent hits, conflicts,
+		// borrowed victim payload aliasing, and invalid specs (empty/oversized key,
+		// oversized payload, attempt == 0, .unset status, and key-vs-payload precedence).
+		mut rec_key := key
+		ref_idx := o.find(key)
+		mut eff_id := u64(k_idx + 1)
+		mut att := u32(1)
+		mut st := pick_receipt_status(rng.next_int(5) + 1)
+		mut ec := rng.next_int(3) * 100
+		mut use_victim_payload := false
+		mut vic_key := ''
+
+		if op == 7 {
+			bad_mode := rng.next_int(5)
+			if bad_mode == 0 {
+				st = .unset
+			} else if bad_mode == 1 {
+				att = 0
+			} else if bad_mode == 2 {
+				rec_key = ''
+			} else if bad_mode == 3 {
+				// Exceeds max_id_bytes=32 AND oversized payload to verify precedence (70012 before 70008).
+				rec_key = 'oversized-receipt-key-exceeding-32-bytes-limit'
+				unsafe {
+					if p.cap > 0 {
+						p.free()
+					}
+				}
+				p = []u8{len: 20, cap: 20, init: u8(0x55)}
+			} else {
+				// Valid key with oversized payload -> 70008.
+				unsafe {
+					if p.cap > 0 {
+						p.free()
+					}
+				}
+				p = []u8{len: 20, cap: 20, init: u8(0x66)}
+			}
+		} else if ref_idx >= 0 {
+			cur := &o.entries[ref_idx]
+			eff_id = if op == 6 { cur.effect_id + 999 } else { cur.effect_id }
+			if cur.status.is_terminal() {
+				if op <= 2 {
+					// Exact idempotent hit.
+					st = cur.status
+					att = cur.attempt
+					ec = cur.error_code
+					unsafe {
+						if p.cap > 0 {
+							p.free()
+						}
+					}
+					p = ref_clone_bytes(cur.payload)
+				} else {
+					// Divergent terminal overwrite attempt.
+					st = cur.status
+					att = cur.attempt + u32(op % 2)
+					ec = cur.error_code + 1
+				}
+			} else if cur.status == .pending {
+				att = if op == 5 { cur.attempt + 1 } else { cur.attempt }
+				st = if op == 4 {
+					state.ReceiptStatus.pending
+				} else {
+					pick_receipt_status(rng.next_int(4) + 2)
+				}
+			} else if cur.status == .failed_retryable {
+				att = if op == 5 {
+					cur.attempt
+				} else if cur.attempt < max_u32 {
+					cur.attempt + 1
+				} else {
+					max_u32
+				}
+				st = pick_receipt_status(rng.next_int(5) + 1)
+			} else {
+				// .uncertain: blind record must always fail 70012.
+				att = cur.attempt
+				st = .succeeded
+			}
+		} else {
+			// Fresh key: sometimes give a brand-new effect_id after prior eviction,
+			// and when evicting sometimes alias the first terminal entry's borrowed payload.
+			eff_id = u64(step_i + 1000)
+			if o.evict_oldest && o.entries.len >= o.max_entries && op == 0 {
+				for j in 0 .. o.entries.len {
+					if o.entries[j].status.is_terminal() {
+						use_victim_payload = true
+						vic_key = o.entries[j].key
+						break
+					}
+				}
+			}
+		}
+
+		mut payload_arg := p
+		if use_victim_payload {
+			if vv := l.get(vic_key) {
+				payload_arg = vv.result_payload
+			}
+		}
+		spec := state.ReceiptSpec{
+			idempotency_key: rec_key
+			effect_id:       eff_id
+			attempt:         att
+			status:          st
+			error_code:      ec
+			result_payload:  payload_arg
+		}
+		exp_code, exp_out := o.record(spec)
+		if got_out := l.record(spec) {
+			if exp_code != 0 || got_out != exp_out {
+				eprintln('receipt record mismatch seed=${seed} step=${step_i} exp=${exp_code}/${exp_out} got=ok/${got_out}')
+				assert false
+			}
+		} else {
+			got_code := errors.code_of(err)
+			errors.destroy_error(err)
+			if got_code != exp_code {
+				eprintln('receipt record err mismatch seed=${seed} step=${step_i} exp=${exp_code} got=${got_code}')
+				assert false
+			}
+		}
+	} else {
+		// reconcile() path: valid, absent, empty/oversized key, non-uncertain, regressive attempt,
+		// invalid target, oversized payload, and self-aliasing.
+		mut recon_key := key
+		if op == 11 && rng.next_int(3) == 0 {
+			recon_key = if rng.next_int(2) == 0 {
+				''
+			} else {
+				'oversized-receipt-key-exceeding-32-bytes-limit'
+			}
+		}
+		ref_idx := o.find(recon_key)
+		mut att := u32(1)
+		mut target := pick_receipt_status(rng.next_int(6))
+		mut use_self_payload := false
+		if ref_idx >= 0 {
+			cur := &o.entries[ref_idx]
+			if cur.status == .uncertain && op <= 9 {
+				att = if op == 8 { cur.attempt } else { cur.attempt + 1 }
+				rpick := rng.next_int(3)
+				target = if rpick == 0 {
+					state.ReceiptStatus.succeeded
+				} else if rpick == 1 {
+					state.ReceiptStatus.failed_permanent
+				} else {
+					state.ReceiptStatus.failed_retryable
+				}
+				use_self_payload = (op == 9)
+			} else {
+				att = if cur.attempt > 1 { cur.attempt - 1 } else { u32(1) }
+			}
+		}
+		mut payload_arg := p
+		if use_self_payload {
+			if vv := l.get(recon_key) {
+				payload_arg = vv.result_payload
+			}
+		}
+		ec := rng.next_int(3) * 50
+		exp_code := o.reconcile(recon_key, target, att, ec, payload_arg)
+		if _ := l.reconcile(recon_key, target, att, ec, payload_arg) {
+			if exp_code != 0 {
+				eprintln('receipt reconcile mismatch seed=${seed} step=${step_i} exp=${exp_code} got=ok')
+				assert false
+			}
+		} else {
+			got_code := errors.code_of(err)
+			errors.destroy_error(err)
+			if got_code != exp_code {
+				eprintln('receipt reconcile err mismatch seed=${seed} step=${step_i} exp=${exp_code} got=${got_code}')
+				assert false
+			}
+		}
+	}
+	assert_receipt_oracle_parity(&l, &o, universe, seed, step_i)
+}
+
+fn test_law_receipt_differential_linear_oracle_and_max_u32() ! {
+	capacities := [1, 2, 3, 5, 8, 12, 24]
+	defer {
+		unsafe {
+			capacities.free()
+		}
+	}
+	mut universe := []string{cap: 36}
+	for i in 0 .. 36 {
+		universe << fmt_rk_key(i)
+	}
+	defer {
+		unsafe {
+			universe.free()
+		}
+	}
+
+	for cap_idx in 0 .. capacities.len {
+		cap_n := capacities[cap_idx]
+		for seed_i in 0 .. 10 {
+			seed := u64(0xa5a55a5a01234567) ^ (u64(cap_idx) << 16) ^ u64(seed_i + 1)
+			mut rng := LcgRng{
+				s: seed
+			}
+			cap_pol := if seed_i % 2 == 0 {
+				state.CapacityPolicy.evict_oldest
+			} else {
+				state.CapacityPolicy.reject_when_full
+			}
+			cfg := state.ReceiptLedgerConfig{
+				max_entries:       cap_n
+				max_id_bytes:      32
+				max_payload_bytes: 16
+				capacity_policy:   cap_pol
+			}
+			mut l := state.new_receipt_ledger(cfg)!
+			defer {
+				l.destroy()
+			}
+			mut o := new_ref_receipt_oracle(cfg)
+			defer {
+				o.destroy()
+			}
+			for step_i in 0 .. 120 {
+				run_receipt_oracle_step(mut l, mut o, mut rng, universe, seed, step_i)!
+			}
+		}
+	}
+
+	// Explicit max_u32 attempt overflow on .failed_retryable preserves entry and index atomically.
+	mut lm := state.new_receipt_ledger(state.ReceiptLedgerConfig{
+		max_entries:       4
+		max_id_bytes:      32
+		max_payload_bytes: 16
+		capacity_policy:   .reject_when_full
+	})!
+	defer {
+		lm.destroy()
+	}
+	empty_p := []u8{}
+	assert lm.record(state.ReceiptSpec{
+		idempotency_key: 'max-att'
+		effect_id:       77
+		attempt:         max_u32
+		status:          .failed_retryable
+		error_code:      503
+		result_payload:  empty_p
+	})! == .recorded
+	if _ := lm.record(state.ReceiptSpec{
+		idempotency_key: 'max-att'
+		effect_id:       77
+		attempt:         max_u32
+		status:          .succeeded
+		result_payload:  empty_p
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_overflow
+		errors.destroy_error(err)
+	}
+	vm := lm.get('max-att') or {
+		assert false
+		return
+	}
+	assert vm.status == .failed_retryable && vm.attempt == max_u32 && vm.effect_id == 77
+}
