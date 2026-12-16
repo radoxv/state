@@ -117,7 +117,7 @@ reconciliation, and LIFO saga compensation (verified leak-free with `make lsan`)
 | Module | Import | Summary |
 | :--- | :--- | :--- |
 | [State](docs/modules/state.md) | `import state` | Pure `transition[S, E]`, `Machine[S, E]`, `Event[E]`, `Effect`/`EffectCollector`, `Snapshot[S]`, `replay`, `ReceiptLedger` |
-| [Workflow](docs/modules/workflow.md) | `import state.workflow` | Journaled `Run`, `execute_step`, `RetryPolicy` backoff, persistent timers, crash reconciliation, LIFO compensations |
+| [Workflow](docs/modules/workflow.md) | `import state.workflow` | Journaled `Run`, `execute_step`, `RetryPolicy` backoff, persistent timers, crash reconciliation, LIFO compensations, opt-in adaptive cost-based checkpointing |
 
 ## Scope & Limits
 
@@ -135,8 +135,8 @@ reconciliation, and LIFO saga compensation (verified leak-free with `make lsan`)
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 30
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 34
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh

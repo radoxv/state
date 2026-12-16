@@ -61,13 +61,33 @@
    (`70109`) if the run is awaiting reconciliation of an unrelated step;
    `.compensated` -> 0-write no-op. `status` transitions to `.compensating`
    only after the first `comp_dispatched` append succeeds.
-7. **Lossless `WFS1` Snapshots, Compaction & `state.EffectView` Bridge:**
+7. **Lossless `WFS1` Snapshots, Compaction, Opt-In Adaptive Checkpointing & `state.EffectView` Bridge:**
    `checkpoint()` encodes complete run state (including `effect_id`,
-   `idempotency`, exact `input`, retry RNG, timers, compensations, and clock
-   epoch); `compact()` rejects uncheckpointed runs (`70109`) and compacts via
-   `journal.compact_before(last_checkpoint_seq + 1)`; `apply_effect` bridges
-   `state.EffectView` cleanly into `.executed`/`.replayed`/`.scheduled_retry`,
-   `.timer_scheduled`, or `.compensation_registered`.
+   `idempotency`, exact `input`, `has_rng_state`, retry RNG, historical run
+   flags, timers, compensations, and clock epoch) as `WFS1` v2 while
+   backward-compatibly decoding `WFS1` v1 snapshots from `0.1.x`; `compact()`
+   rejects uncheckpointed runs (`70109`) and compacts via
+   `journal.compact_before(last_checkpoint_seq + 1)`. `RunConfig.checkpoint`
+   defaults to `CheckpointPolicy.manual` (zero drift for existing callers) and
+   supports opt-in `.fixed_interval` and `.adaptive_cost` (comparing cumulative
+   replay cost against exact `WFS1` snapshot + optional compaction write cost
+   via `cost_ratio_bps` or integer Young-Daly `mtbf_cost_bytes`, with optional
+   `max_records_between` / `max_replay_bytes_between` ceilings and proactive
+   `max_total_bytes` compaction headroom triggering). Automatic evaluation runs
+   after successful mutating transitions and on-demand via `maybe_checkpoint()`
+   (permanent error returns still accumulate exact replay debt counters).
+   Post-commit checkpoint maintenance is strictly separated from committed step
+   durability: snapshot or compaction faults report explicit `CheckpointOutcome`
+   (`.failed` / `.compact_failed`) without rolling back or masking committed
+   steps or resetting uncheckpointed replay debt when snapshot persistence fails.
+   Honest storage boundaries apply: a write, sync, or torn-write fault during
+   `storage.journal.snapshot()` fences the live journal handle (committed steps
+   still replay on the live handle, while new appends fail pre-dispatch with
+   `err_io_failed` `70111` until reopened), and a torn snapshot tail requires
+   `RecoveryMode.truncate_corrupt_tail` (or operator repair under `.strict_fail`)
+   to reopen. `apply_effect` bridges `state.EffectView` cleanly into
+   `.executed`/`.replayed`/`.scheduled_retry`, `.timer_scheduled`, or
+   `.compensation_registered`.
 
 ## 2. On-Disk Binary Formats (`codec.Writer` / `codec.Reader`, Little-Endian)
 
@@ -84,9 +104,9 @@
 | Field | Type | Description |
 |---|---|---|
 | `magic` | `4 bytes` | `'WFS1'` |
-| `version` | `u16` | `1` |
-| `header` | fields | `run_id`, `workflow_name`, `schema_version`, `clock_domain_id`, `clock_epoch`, `last_observed_now_ns`, `status`, `next_timer_seq`, `next_comp_seq`, `run_error_code`, `output` |
-| `steps` | array | Complete step/receipt table (`step_name`, `idempotency_key`, `idempotency`, `effect_id`, `input`, `attempt`, `status`, `error_code`, `rng_state`, `next_retry_at_ns`, `result_payload`) — rebuilds `ReceiptLedger` losslessly |
+| `version` | `u16` | `2` (encoder emits `2`; decoder backward-compatibly reads both `1` and `2`) |
+| `header` | fields | `run_id`, `workflow_name`, `schema_version`, `clock_domain_id`, `clock_epoch`, `last_observed_now_ns`, `status`, `run_flags` (`u8` in v2: `had_comp_started` / `had_run_failed`), `next_timer_seq`, `next_comp_seq`, `run_error_code`, `output` |
+| `steps` | array | Complete step/receipt table (`step_name`, `idempotency_key`, `idempotency`, `effect_id`, `input`, `attempt`, `status`, `error_code`, `has_rng_state` (`u8` in v2), `rng_state`, `next_retry_at_ns`, `result_payload`) — rebuilds `ReceiptLedger` and retry RNG state losslessly |
 | `timers` | array | User timers (`timer_id`, `timer_seq`, `delay_ns`, `fire_at_ns`, `status`) |
 | `compensations` | array | Saga compensations (`comp_seq`, `idempotency_key`, `idempotency`, `target`, `payload`, `status`, `attempts`, `error_code`) |
 
@@ -163,6 +183,62 @@ pub enum StepDisposition {
 	compensation_registered
 }
 pub enum CompensationStatus { unset, registered, in_flight, completed, failed, uncertain }
+pub enum CheckpointPolicy { unset, manual, fixed_interval, adaptive_cost }
+pub enum CheckpointStatus {
+	unset
+	not_needed
+	checkpointed
+	checkpointed_and_compacted
+	failed
+	compact_failed
+}
+
+pub struct CheckpointConfig {
+pub:
+	policy                   CheckpointPolicy = .manual
+	compact_after_checkpoint bool
+	interval_records         u64
+	cost_ratio_bps           u64
+	record_overhead_bytes    u64
+	min_records_between      u64
+	mtbf_cost_bytes          u64
+	max_records_between      u64
+	max_replay_bytes_between u64
+}
+pub fn (c CheckpointConfig) validate() !
+
+pub struct CheckpointOutcome {
+pub:
+	status             CheckpointStatus
+	checkpoint_seq     u64
+	snapshot_bytes     u64
+	compacted_bytes    u64
+	replay_cost_before u64
+	threshold_cost     u64
+	records_before     u64
+	duration_ns        u64
+	error_code         int
+}
+
+pub struct CheckpointStats {
+pub:
+	policy                         CheckpointPolicy
+	last_checkpoint_seq            u64
+	records_since_checkpoint       u64
+	replay_bytes_since_checkpoint  u64
+	current_replay_cost            u64
+	estimated_snapshot_bytes       u64
+	current_threshold_cost         u64
+	checkpoints_completed          u64
+	checkpoints_failed             u64
+	compactions_completed          u64
+	compactions_failed             u64
+	total_event_bytes_written      u64
+	total_snapshot_bytes_written   u64
+	total_compaction_bytes_written u64
+	last_snapshot_bytes            u64
+	last_snapshot_duration_ns      u64
+}
 
 pub struct RunConfig {
 pub:
@@ -173,6 +249,7 @@ pub:
 	uncertain_policy  UncertainRecoveryPolicy
 	clock             bctx.MonotonicClockRef
 	journal           journal.JournalConfig
+	checkpoint        CheckpointConfig
 	max_steps         int
 	max_timers        int
 	max_compensations int
@@ -230,6 +307,7 @@ pub:
 	attempt          u32
 	replayed         bool
 	next_retry_at_ns u64
+	checkpoint       CheckpointOutcome
 mut:
 	timer_id_str string
 	payload      []u8
@@ -249,6 +327,7 @@ pub:
 pub struct TimerPollReport {
 pub:
 	fired_count int
+	checkpoint  CheckpointOutcome
 mut:
 	fired_ids []string
 }
@@ -260,6 +339,7 @@ pub:
 	executed_count int
 	skipped_count  int
 	total_count    int
+	checkpoint     CheckpointOutcome
 }
 
 pub struct RunStats {
@@ -296,6 +376,8 @@ pub fn (r &Run) journal_last_seq() u64
 pub fn (r &Run) journal_synced_seq() u64
 pub fn (r &Run) journal_size_bytes() u64
 pub fn (r &Run) stats() RunStats
+pub fn (r &Run) checkpoint_stats() CheckpointStats
+pub fn (r &Run) last_checkpoint_outcome() CheckpointOutcome
 pub fn (r &Run) step_receipt(idempotency_key string) ?state.ReceiptView
 pub fn (r &Run) timer_status(timer_id string) ?TimerStatus
 pub fn (r &Run) next_timer_due_ns() ?u64
@@ -321,6 +403,7 @@ pub fn (mut r Run) complete(mut ctx bctx.Context, output []u8) !
 pub fn (mut r Run) fail(mut ctx bctx.Context, error_code int) !
 pub fn (mut r Run) cancel(mut ctx bctx.Context) !
 pub fn (mut r Run) sync() !
+pub fn (mut r Run) maybe_checkpoint() !CheckpointOutcome
 pub fn (mut r Run) checkpoint() !u64
 pub fn (mut r Run) compact() !u64
 pub fn (mut r Run) close() !

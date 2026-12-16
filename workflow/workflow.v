@@ -104,6 +104,7 @@ pub enum CompensationStatus {
 
 // RunConfig configures a durable workflow Run and its underlying storage.journal.
 // clock_epoch must be non-zero and identifies the monotonic timeline across restarts.
+// checkpoint defaults to CheckpointPolicy.manual for zero drift on existing callers.
 pub struct RunConfig {
 pub:
 	run_id            string
@@ -113,6 +114,7 @@ pub:
 	uncertain_policy  UncertainRecoveryPolicy
 	clock             bctx.MonotonicClockRef
 	journal           journal.JournalConfig
+	checkpoint        CheckpointConfig
 	max_steps         int
 	max_timers        int
 	max_compensations int
@@ -120,8 +122,8 @@ pub:
 	max_payload_bytes int
 }
 
-// validate verifies all RunConfig policies, bounds, clock, JournalConfig, and
-// worst-case single WFJ1 record headroom against journal.max_record_bytes.
+// validate verifies all RunConfig policies, bounds, clock, JournalConfig,
+// CheckpointConfig, and worst-case single WFJ1 record headroom against journal.max_record_bytes.
 pub fn (c RunConfig) validate() ! {
 	if c.uncertain_policy == .unset || !c.clock.is_valid() || c.schema_version == 0
 		|| c.clock_epoch == 0 || c.max_steps <= 0 || c.max_timers <= 0 || c.max_compensations <= 0
@@ -130,6 +132,7 @@ pub fn (c RunConfig) validate() ! {
 		|| c.workflow_name.len > c.max_id_bytes {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid workflow run config')
 	}
+	c.checkpoint.validate()!
 	c.journal.validate() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid workflow journal config')
@@ -152,6 +155,23 @@ pub fn (c RunConfig) validate() ! {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'journal max_record_bytes too small for workflow step record')
 	}
 	_ = workflow_codec_limits(c)!
+	if !memory.check_array_metadata_cap(c.max_steps, u64(sizeof(StepEntry)))
+		|| !memory.check_array_metadata_cap(c.max_timers, u64(sizeof(TimerEntry)))
+		|| !memory.check_array_metadata_cap(c.max_compensations, u64(sizeof(CompEntry))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'workflow table capacity exceeds representable array size')
+	}
+	_ = wf_next_index_cap(c.max_steps, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_steps index capacity overflow')
+	}
+	_ = wf_next_index_cap(c.max_timers, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_timers index capacity overflow')
+	}
+	_ = wf_next_index_cap(c.max_compensations, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_compensations index capacity overflow')
+	}
 }
 
 // StepResult carries an owned payload produced by StepFn (consumed and freed by Run).
@@ -243,12 +263,14 @@ pub:
 
 // StepOutcome reports the result of execute_step / execute_step_with_budget / apply_effect.
 // Single owner; call destroy() idempotently under -gc none.
+// checkpoint reports post-commit maintenance outcome strictly separated from step durability.
 pub struct StepOutcome {
 pub:
 	disposition      StepDisposition
 	attempt          u32
 	replayed         bool
 	next_retry_at_ns u64
+	checkpoint       CheckpointOutcome
 mut:
 	timer_id_str string
 	payload      []u8
@@ -291,6 +313,7 @@ pub:
 pub struct TimerPollReport {
 pub:
 	fired_count int
+	checkpoint  CheckpointOutcome
 mut:
 	fired_ids []string
 }
@@ -319,6 +342,7 @@ pub:
 	executed_count int
 	skipped_count  int
 	total_count    int
+	checkpoint     CheckpointOutcome
 }
 
 // RunStats exposes descriptive workflow execution counters.
@@ -355,6 +379,7 @@ pub struct Run {
 	uncertain_policy  UncertainRecoveryPolicy
 	clock             bctx.MonotonicClockRef
 	journal_cfg       journal.JournalConfig
+	checkpoint_cfg    CheckpointConfig
 	max_steps         int
 	max_timers        int
 	max_compensations int
@@ -362,23 +387,42 @@ pub struct Run {
 	max_payload_bytes int
 	initialized       bool
 mut:
-	closed               bool
-	had_comp_started     bool
-	had_run_failed       bool
-	run_id_str           string
-	workflow_name_str    string
-	status_val           RunStatus
-	run_error_code       int
-	last_observed_now_ns u64
-	output_bytes         []u8
-	last_checkpoint_seq  u64
-	next_timer_seq       u64 = 1
-	next_comp_seq        u64 = 1
-	steps                []StepEntry
-	timers               []TimerEntry
-	compensations        []CompEntry
-	j                    journal.Journal
-	receipts             state.ReceiptLedger
+	closed                         bool
+	had_comp_started               bool
+	had_run_failed                 bool
+	run_id_str                     string
+	workflow_name_str              string
+	status_val                     RunStatus
+	run_error_code                 int
+	last_observed_now_ns           u64
+	output_bytes                   []u8
+	last_checkpoint_seq            u64
+	next_timer_seq                 u64 = 1
+	next_comp_seq                  u64 = 1
+	steps                          []StepEntry
+	timers                         []TimerEntry
+	compensations                  []CompEntry
+	step_index                     WfKeyIndex
+	timer_index                    WfKeyIndex
+	comp_index                     WfKeyIndex
+	wfs1_steps_bytes               u64
+	wfs1_timers_bytes              u64
+	wfs1_comps_bytes               u64
+	records_since_checkpoint       u64
+	replay_bytes_since_checkpoint  u64
+	interval_ref_snap_cost         u64
+	checkpoints_completed          u64
+	checkpoints_failed             u64
+	compactions_completed          u64
+	compactions_failed             u64
+	total_event_bytes_written      u64
+	total_snapshot_bytes_written   u64
+	total_compaction_bytes_written u64
+	last_snapshot_bytes            u64
+	last_snapshot_duration_ns      u64
+	last_ckpt_outcome              CheckpointOutcome
+	j                              journal.Journal
+	receipts                       state.ReceiptLedger
 }
 
 fn (r &Run) as_config() RunConfig {
@@ -390,6 +434,7 @@ fn (r &Run) as_config() RunConfig {
 		uncertain_policy:  r.uncertain_policy
 		clock:             r.clock
 		journal:           r.journal_cfg
+		checkpoint:        r.checkpoint_cfg
 		max_steps:         r.max_steps
 		max_timers:        r.max_timers
 		max_compensations: r.max_compensations
@@ -452,7 +497,9 @@ fn check_wf_ctx(ctx &bctx.Context) ! {
 }
 
 fn (mut r Run) append_wf_record(rec WfRecord) !journal.RecordMeta {
-	mut buf := []u8{len: int(r.journal_cfg.max_record_bytes)}
+	cfg := r.as_config()
+	buf_len := int(wfj1_max_record_bytes(cfg))
+	mut buf := []u8{len: buf_len, cap: buf_len}
 	defer {
 		unsafe {
 			if buf.cap > 0 {
@@ -460,8 +507,13 @@ fn (mut r Run) append_wf_record(rec WfRecord) !journal.RecordMeta {
 			}
 		}
 	}
-	n := encode_wfj1_into(mut buf, r.as_config(), rec)!
-	return r.j.append(buf[..n]) or { return map_journal_err(err) }
+	n := encode_wfj1_into(mut buf, cfg, rec)!
+	meta := r.j.append(buf[..n]) or { return map_journal_err(err) }
+	frame_bytes := sat_add_u64(u64(journal.record_overhead_bytes), u64(n))
+	r.records_since_checkpoint = sat_add_u64(r.records_since_checkpoint, 1)
+	r.replay_bytes_since_checkpoint = sat_add_u64(r.replay_bytes_since_checkpoint, frame_bytes)
+	r.total_event_bytes_written = sat_add_u64(r.total_event_bytes_written, frame_bytes)
+	return meta
 }
 
 fn (mut r Run) rebuild_receipts() ! {
@@ -516,6 +568,7 @@ fn new_empty_run(cfg RunConfig, j journal.Journal) !Run {
 		uncertain_policy:  cfg.uncertain_policy
 		clock:             cfg.clock
 		journal_cfg:       cfg.journal
+		checkpoint_cfg:    cfg.checkpoint
 		max_steps:         cfg.max_steps
 		max_timers:        cfg.max_timers
 		max_compensations: cfg.max_compensations
@@ -616,30 +669,24 @@ pub fn start_file(path string, cfg RunConfig) !Run {
 }
 
 fn (r &Run) find_step_idx(key string) int {
-	for i in 0 .. r.steps.len {
-		if r.steps[i].idempotency_key == key {
-			return i
-		}
+	if r.steps.len == 0 {
+		return -1
 	}
-	return -1
+	return r.step_index.find_step(r.steps, key, wf_hash_str(key))
 }
 
 fn (r &Run) find_timer_idx(timer_id string) int {
-	for i in 0 .. r.timers.len {
-		if r.timers[i].timer_id == timer_id {
-			return i
-		}
+	if r.timers.len == 0 {
+		return -1
 	}
-	return -1
+	return r.timer_index.find_timer(r.timers, timer_id, wf_hash_str(timer_id))
 }
 
 fn (r &Run) find_comp_idx(key string) int {
-	for i in 0 .. r.compensations.len {
-		if r.compensations[i].idempotency_key == key {
-			return i
-		}
+	if r.compensations.len == 0 {
+		return -1
 	}
-	return -1
+	return r.comp_index.find_comp(r.compensations, key, wf_hash_str(key))
 }
 
 fn (r &Run) has_uncertain_items() bool {
@@ -656,8 +703,25 @@ fn (r &Run) has_uncertain_items() bool {
 	return false
 }
 
+fn (r &Run) has_blocking_uncertain_items() bool {
+	for i in 0 .. r.steps.len {
+		if r.steps[i].status == .uncertain
+			&& (r.steps[i].idempotency == .non_idempotent || r.uncertain_policy == .mark_uncertain) {
+			return true
+		}
+	}
+	for i in 0 .. r.compensations.len {
+		if r.compensations[i].status == .uncertain
+			&& (r.compensations[i].idempotency == .non_idempotent
+				|| r.uncertain_policy == .mark_uncertain) {
+			return true
+		}
+	}
+	return false
+}
+
 fn (mut r Run) resolve_reconciliation_status() {
-	if r.status_val != .awaiting_reconciliation || r.has_uncertain_items() {
+	if r.status_val != .awaiting_reconciliation || r.has_blocking_uncertain_items() {
 		return
 	}
 	mut comp_started := r.had_comp_started
@@ -748,15 +812,23 @@ fn (mut r Run) apply_replayed_record(rec WfRecord, mut id ReplayIdentity) ! {
 				if r.steps.len >= r.max_steps {
 					return errors.new_literal(err_corrupt_history, .corrupt, 'step count exceeds max_steps')
 				}
+				r.step_index.ensure_step_cap(r.steps, r.steps.len + 1) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_corrupt_history, .corrupt, 'step index capacity exceeded')
+				}
+				kh := wf_hash_str(rec.idempotency_key)
+				new_idx := r.steps.len
 				r.steps << StepEntry{
 					step_name:       rec.step_name.clone()
 					idempotency_key: rec.idempotency_key.clone()
+					key_hash:        kh
 					idempotency:     rec.idempotency
 					effect_id:       rec.effect_id
 					input:           clone_bytes_wf(rec.input)
 					attempt:         rec.attempt
 					status:          .pending
 				}
+				wf_insert_bucket(mut r.step_index.buckets, kh, new_idx)
 			}
 		}
 		.step_completed {
@@ -818,15 +890,32 @@ fn (mut r Run) apply_replayed_record(rec WfRecord, mut id ReplayIdentity) ! {
 			if r.timers.len >= r.max_timers {
 				return errors.new_literal(err_corrupt_history, .corrupt, 'timer count exceeds max_timers')
 			}
+			for ti in 0 .. r.timers.len {
+				if r.timers[ti].timer_seq == rec.timer_seq {
+					return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate timer_seq in journal')
+				}
+			}
+			next_tseq := memory.checked_add_u64(rec.timer_seq, 1) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'timer_seq overflow in journal')
+			}
+			r.timer_index.ensure_timer_cap(r.timers, r.timers.len + 1) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'timer index capacity exceeded')
+			}
+			th := wf_hash_str(rec.timer_id)
+			new_tidx := r.timers.len
 			r.timers << TimerEntry{
 				timer_id:   rec.timer_id.clone()
+				id_hash:    th
 				timer_seq:  rec.timer_seq
 				delay_ns:   rec.delay_ns
 				fire_at_ns: rec.fire_at_ns
 				status:     .pending
 			}
-			if rec.timer_seq >= r.next_timer_seq {
-				r.next_timer_seq = rec.timer_seq + 1
+			wf_insert_bucket(mut r.timer_index.buckets, th, new_tidx)
+			if next_tseq > r.next_timer_seq {
+				r.next_timer_seq = next_tseq
 			}
 		}
 		.timer_fired {
@@ -851,16 +940,33 @@ fn (mut r Run) apply_replayed_record(rec WfRecord, mut id ReplayIdentity) ! {
 			if r.compensations.len >= r.max_compensations {
 				return errors.new_literal(err_corrupt_history, .corrupt, 'comp count exceeds max_compensations')
 			}
+			for ci in 0 .. r.compensations.len {
+				if r.compensations[ci].comp_seq == rec.comp_seq {
+					return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate comp_seq in journal')
+				}
+			}
+			next_cseq := memory.checked_add_u64(rec.comp_seq, 1) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'comp_seq overflow in journal')
+			}
+			r.comp_index.ensure_comp_cap(r.compensations, r.compensations.len + 1) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'comp index capacity exceeded')
+			}
+			ch := wf_hash_str(rec.idempotency_key)
+			new_cidx := r.compensations.len
 			r.compensations << CompEntry{
 				comp_seq:        rec.comp_seq
 				idempotency_key: rec.idempotency_key.clone()
+				key_hash:        ch
 				idempotency:     rec.idempotency
 				target:          rec.target.clone()
 				payload:         clone_bytes_wf(rec.payload)
 				status:          .registered
 			}
-			if rec.comp_seq >= r.next_comp_seq {
-				r.next_comp_seq = rec.comp_seq + 1
+			wf_insert_bucket(mut r.comp_index.buckets, ch, new_cidx)
+			if next_cseq > r.next_comp_seq {
+				r.next_comp_seq = next_cseq
 			}
 		}
 		.comp_dispatched {
@@ -945,6 +1051,7 @@ fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
 
 	mut from_seq := u64(1)
 	if mut snap := r.j.latest_snapshot() {
+		snap_payload_len := u64(snap.payload_view().len)
 		mut wsnap := decode_wfs1(snap.payload_view(), cfg) or {
 			snap.destroy()
 			return err
@@ -959,16 +1066,15 @@ fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
 		id.epoch = wsnap.clock_epoch
 		r.last_observed_now_ns = wsnap.last_observed_now_ns
 		r.status_val = wsnap.status
-		if wsnap.status == .failed {
-			r.had_run_failed = true
-		} else if wsnap.status == .compensating {
-			r.had_comp_started = true
-		}
+		r.had_comp_started = wsnap.had_comp_started
+		r.had_run_failed = wsnap.had_run_failed
 		r.next_timer_seq = wsnap.next_timer_seq
 		r.next_comp_seq = wsnap.next_comp_seq
 		r.run_error_code = int(wsnap.run_error_code)
 		r.output_bytes = clone_bytes_wf(wsnap.output)
 		r.last_checkpoint_seq = snap_seq
+		r.last_snapshot_bytes = snap_payload_len
+		r.interval_ref_snap_cost = snapshot_write_cost_for_payload(snap_payload_len, cfg.checkpoint.compact_after_checkpoint)
 		for i in 0 .. wsnap.steps.len {
 			r.steps << wsnap.steps[i]
 		}
@@ -993,6 +1099,24 @@ fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
 		wsnap.timers = []TimerEntry{}
 		wsnap.compensations = []CompEntry{}
 		wsnap.destroy()
+		if r.steps.len > 0 {
+			r.step_index.ensure_step_cap(r.steps, r.steps.len) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'step index capacity exceeded')
+			}
+		}
+		if r.timers.len > 0 {
+			r.timer_index.ensure_timer_cap(r.timers, r.timers.len) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'timer index capacity exceeded')
+			}
+		}
+		if r.compensations.len > 0 {
+			r.comp_index.ensure_comp_cap(r.compensations, r.compensations.len) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'comp index capacity exceeded')
+			}
+		}
 		from_seq = snap_seq + 1
 	} else {
 		code := errors.code_of(err)
@@ -1014,6 +1138,7 @@ fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
 			break
 		}
 		if jrec.kind() == .event {
+			rec_payload_len := u64(jrec.payload_view().len)
 			mut wfrec := decode_wfj1(jrec.payload_view(), cfg) or {
 				jrec.destroy()
 				return err
@@ -1024,6 +1149,10 @@ fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
 				return err
 			}
 			wfrec.destroy()
+			frame_bytes := sat_add_u64(u64(journal.record_overhead_bytes), rec_payload_len)
+			r.records_since_checkpoint = sat_add_u64(r.records_since_checkpoint, 1)
+			r.replay_bytes_since_checkpoint = sat_add_u64(r.replay_bytes_since_checkpoint,
+				frame_bytes)
 		} else {
 			jrec.destroy()
 		}
@@ -1063,6 +1192,7 @@ fn replay_journal_into_run(mut r Run, cfg RunConfig) ! {
 		}
 	}
 	r.resolve_reconciliation_status()
+	r.recompute_wfs1_body_sizes()
 	r.rebuild_receipts()!
 }
 
@@ -1407,6 +1537,9 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 				disposition: .replayed
 				attempt:     existing.attempt
 				replayed:    true
+				checkpoint:  CheckpointOutcome{
+					status: .not_needed
+				}
 				payload:     clone_bytes_wf(existing.result_payload)
 			}
 		}
@@ -1458,6 +1591,9 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 					attempt:          existing.attempt
 					replayed:         false
 					next_retry_at_ns: existing.next_retry_at_ns
+					checkpoint:       CheckpointOutcome{
+						status: .not_needed
+					}
 				}
 			}
 			if int(existing.attempt) >= max_attempts {
@@ -1481,6 +1617,7 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 		if r.steps.len >= r.max_steps {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_steps exceeded')
 		}
+		r.step_index.ensure_step_cap(r.steps, r.steps.len + 1)!
 	}
 
 	now_ns := r.clock.now_ns()
@@ -1512,17 +1649,20 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 	r.last_observed_now_ns = now_ns
 
 	if idx < 0 {
+		kh := wf_hash_str(spec.idempotency_key)
 		r.steps << StepEntry{
 			step_name:       spec.step_name.clone()
 			idempotency_key: spec.idempotency_key.clone()
+			key_hash:        kh
 			idempotency:     spec.idempotency
 			effect_id:       spec.effect_id
 			input:           clone_bytes_wf(spec.input)
 			attempt:         next_attempt
 			status:          .pending
-			rng_state:       cur_rng
 		}
 		idx = r.steps.len - 1
+		wf_insert_bucket(mut r.step_index.buckets, kh, idx)
+		r.wfs1_steps_bytes = sat_add_u64(r.wfs1_steps_bytes, wfs1_step_entry_len(&r.steps[idx]))
 		empty_p := []u8{}
 		_ = r.receipts.record(state.ReceiptSpec{
 			idempotency_key: spec.idempotency_key
@@ -1537,6 +1677,8 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 			r.receipts.reconcile(spec.idempotency_key, .failed_retryable, r.steps[idx].attempt,
 				r.steps[idx].error_code, empty_p) or { return map_receipt_err(err) }
 		}
+		empty_clear := []u8{}
+		r.update_step_payload_size(r.steps[idx].result_payload, empty_clear)
 		unsafe {
 			if r.steps[idx].result_payload.cap > 0 {
 				r.steps[idx].result_payload.free()
@@ -1707,11 +1849,13 @@ fn (mut r Run) execute_step_internal(mut ctx bctx.Context, spec StepSpec, budget
 				error_code:      cb_code
 				result_payload:  empty_p
 			}) or { return map_receipt_err(err) }
+			ckpt := r.evaluate_and_run_checkpoint()
 			return StepOutcome{
 				disposition:      .scheduled_retry
 				attempt:          next_attempt
 				replayed:         false
 				next_retry_at_ns: fire_at_ns
+				checkpoint:       ckpt
 			}
 		}
 
@@ -1807,6 +1951,7 @@ fn (mut r Run) finish_step_success(idx int, spec StepSpec, next_attempt u32, res
 		return err
 	}
 	r.last_observed_now_ns = after_now
+	r.update_step_payload_size(r.steps[idx].result_payload, out_bytes)
 	unsafe {
 		if r.steps[idx].result_payload.cap > 0 {
 			r.steps[idx].result_payload.free()
@@ -1829,10 +1974,12 @@ fn (mut r Run) finish_step_success(idx int, spec StepSpec, next_attempt u32, res
 		}
 		return map_receipt_err(err)
 	}
+	ckpt := r.evaluate_and_run_checkpoint()
 	return StepOutcome{
 		disposition: .executed
 		attempt:     next_attempt
 		replayed:    false
+		checkpoint:  ckpt
 		payload:     out_bytes
 	}
 }
@@ -1882,15 +2029,16 @@ pub fn (mut r Run) apply_effect(mut ctx bctx.Context, eff state.EffectView, opts
 			return errors.new_literal(err_invalid_input, .invalid_input, 'unset effect kind')
 		}
 		.schedule_timer {
-			fire_at := r.schedule_timer(mut ctx, eff.idempotency_key, eff.delay_ns)!
+			fire_at, ckpt := r.schedule_timer_internal(mut ctx, eff.idempotency_key, eff.delay_ns)!
 			return StepOutcome{
 				disposition:      .timer_scheduled
 				next_retry_at_ns: fire_at
+				checkpoint:       ckpt
 				timer_id_str:     eff.idempotency_key.clone()
 			}
 		}
 		.compensate {
-			r.register_compensation(mut ctx, CompensationSpec{
+			ckpt := r.register_compensation_internal(mut ctx, CompensationSpec{
 				idempotency_key: eff.idempotency_key
 				idempotency:     opts.idempotency
 				target:          eff.target
@@ -1898,6 +2046,7 @@ pub fn (mut r Run) apply_effect(mut ctx bctx.Context, eff state.EffectView, opts
 			})!
 			return StepOutcome{
 				disposition: .compensation_registered
+				checkpoint:  ckpt
 			}
 		}
 		.command, .emit_event, .custom {
@@ -1956,6 +2105,7 @@ pub fn (mut r Run) reconcile_step(mut ctx bctx.Context, idempotency_key string, 
 	}
 	_ = r.append_wf_record(rec)!
 	r.last_observed_now_ns = now_ns
+	r.update_step_payload_size(r.steps[idx].result_payload, result_payload)
 	unsafe {
 		if r.steps[idx].result_payload.cap > 0 {
 			r.steps[idx].result_payload.free()
@@ -1967,6 +2117,7 @@ pub fn (mut r Run) reconcile_step(mut ctx bctx.Context, idempotency_key string, 
 	r.receipts.reconcile(idempotency_key, resolved, r.steps[idx].attempt, error_code,
 		result_payload) or { return map_receipt_err(err) }
 	r.resolve_reconciliation_status()
+	_ = r.evaluate_and_run_checkpoint()
 }
 
 // complete durably transitions r to .completed with output payload.
@@ -2010,6 +2161,7 @@ pub fn (mut r Run) complete(mut ctx bctx.Context, output []u8) ! {
 	}
 	r.output_bytes = clone_bytes_wf(output)
 	r.status_val = .completed
+	_ = r.evaluate_and_run_checkpoint()
 }
 
 // fail durably transitions r to .failed with error_code.
@@ -2038,6 +2190,7 @@ pub fn (mut r Run) fail(mut ctx bctx.Context, error_code int) ! {
 	r.run_error_code = error_code
 	r.had_run_failed = true
 	r.status_val = .failed
+	_ = r.evaluate_and_run_checkpoint()
 }
 
 // cancel durably transitions r to .canceled.
@@ -2063,6 +2216,7 @@ pub fn (mut r Run) cancel(mut ctx bctx.Context) ! {
 	_ = r.append_wf_record(rec)!
 	r.last_observed_now_ns = now_ns
 	r.status_val = .canceled
+	_ = r.evaluate_and_run_checkpoint()
 }
 
 // sync flushes the underlying storage.journal according to its DurabilityMode.
@@ -2101,6 +2255,9 @@ pub fn (mut r Run) destroy() {
 	}
 	r.j.destroy()
 	r.receipts.destroy()
+	r.step_index.destroy()
+	r.timer_index.destroy()
+	r.comp_index.destroy()
 	for i in 0 .. r.steps.len {
 		r.steps[i].destroy()
 	}
