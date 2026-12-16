@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "state-workflow-durable"
-intent = "Verify persistent monotonic clock-epoch timers with idempotent replay and conflict rejection, clock domain/epoch mismatch and overflow rejection, LIFO saga compensation resume and uncertain crash reconciliation, and lossless WFS1 checkpoint plus compaction continuity in state.workflow."
+intent = "Verify persistent monotonic clock-epoch timers with idempotent replay and conflict rejection, clock domain/epoch mismatch and overflow rejection, LIFO saga compensation resume and uncertain crash reconciliation, lossless WFS1 checkpoint plus compaction continuity, and opt-in fixed-interval and adaptive replay-cost checkpoint maintenance strictly separated from committed step durability in state.workflow."
 
 [use]
 profile = "state-api@1"
@@ -12,7 +12,7 @@ reads = ["journal", "clock"]
 indirect = ["caller_compensation_callbacks"]
 
 [bind]
-code = ["workflow/durable.v", "workflow/codec.v"]
+code = ["workflow/durable.v", "workflow/codec.v", "workflow/checkpoint.v"]
 
 [cases.workflow-persistent-timers-survive-reopen-and-cancel]
 at = ["unit"]
@@ -85,6 +85,57 @@ then.int_secondary = 70109
 then.bool_output = true
 then.bool_secondary = true
 then.text_output = "done"
+
+[cases.workflow-checkpoint-policy-config-validation-and-manual-zero-drift]
+at = ["unit"]
+writes = []
+when.operation = "wf_ckpt_config_manual"
+then.ok = false
+then.error_code = "70101"
+then.category = "invalid_input"
+then.int_output = 0
+then.int_secondary = 70101
+then.int_tertiary = 70101
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.workflow-adaptive-cost-checkpoint-compaction-and-reopen-parity]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_adaptive_parity"
+when.int_arg = 12
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "adaptive-parity"
+
+[cases.workflow-post-commit-checkpoint-fault-preserves-committed-step]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_ckpt_fault_isol"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 70111
+then.int_tertiary = 3
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "committed"
+
+[cases.workflow-adaptive-snapshot-ok-compact-fault-and-fixed-interval]
+at = ["unit"]
+writes = ["journal"]
+when.operation = "wf_compact_fault_fixed"
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 70111
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "fixed-ok"
 
 [approval]
 behavior_ref = "dr2b:4ad3ff06c417"

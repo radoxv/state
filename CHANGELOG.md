@@ -4,7 +4,41 @@ All notable changes to `radoxv/state` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.1`.
+- No unreleased changes since `0.2.0`.
+
+## 0.2.0
+
+- Add opt-in automatic post-commit checkpoint maintenance (`CheckpointPolicy`,
+  `CheckpointStatus`, `CheckpointConfig`, `CheckpointOutcome`, `CheckpointStats`,
+  `Run.maybe_checkpoint`, `Run.checkpoint_stats`, and
+  `Run.last_checkpoint_outcome`) to `state.workflow`, supporting `.manual`
+  (unchanged default for zero drift), `.fixed_interval`, and `.adaptive_cost`
+  (cumulative replay-cost ratio and integer Young-Daly `mtbf_cost_bytes`
+  threshold with optional record/byte ceilings, proactive `max_total_bytes`
+  compaction headroom triggering, and post-checkpoint compaction) evaluated
+  after successful mutating transitions and on-demand via `maybe_checkpoint()`.
+- Strictly separate committed step durability from post-commit checkpoint
+  maintenance outcomes: snapshot/compaction storage, sync, or size-limit errors
+  are reported via `CheckpointOutcome` (`.failed` / `.compact_failed`) without
+  rolling back, masking, or marking already-committed steps `.uncertain`, and
+  preserve uncheckpointed replay debt counters whenever snapshot persistence
+  fails (while honestly respecting `storage.journal` fencing and recovery-mode
+  rules on snapshot write/sync/torn-write faults).
+- Upgrade `WFS1` snapshot encoding to v2 (with backward-compatible decoding of
+  `0.1.x` `WFS1` v1 snapshots) to persist explicit per-step `has_rng_state` and
+  run history flags losslessly across `.uncertain` and `reconcile_step` paths,
+  add exact O(1) incremental `WFS1` encoded-size accounting, tight `WFJ1`
+  record staging buffers, append-only open-addressing hash indexes for `Run`
+  step/timer/compensation lookups and O(N) `WFS1` duplicate verification,
+  explicit backing-array representability validation, strict `WFJ1` sequence
+  uniqueness/non-wrap validation, and exact blocking-uncertainty reconciliation
+  under `.retry_if_deduplicated`.
+- Add comprehensive unit, fault-injection (memory-backed and file-backed
+  `.fsync_data`/`.fsync_full`/`torn_write` under both `.truncate_corrupt_tail`
+  and `.strict_fail`), and memory + `resume_file` differential oracle tests in
+  `workflow/checkpoint_test.v`, plus 4 new cases in
+  `.drift/contracts/state-workflow-durable.toml` (34 total cases across 4
+  contracts).
 
 ## 0.1.1
 

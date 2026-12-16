@@ -4,6 +4,7 @@ import base.clock
 import base.context as bctx
 import base.errors
 import drift_v
+import os
 import state.workflow
 import storage.journal
 import storage.pages
@@ -416,6 +417,353 @@ fn run_wf_durable_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			bool_sec = r2.journal_last_seq() > seq_before
 			text_out = r2.output_view().bytestr()
 		}
+		'wf_ckpt_config_manual' {
+			mut clk := clock.new_manual_clock(clock.now_utc(), 1000)!
+			defer {
+				clk.destroy()
+			}
+			mono := clk.monotonic_source()!
+			bad_unset := workflow.CheckpointConfig{
+				policy: .unset
+			}
+			if _ := bad_unset.validate() {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bad_fixed := workflow.CheckpointConfig{
+				policy:           .fixed_interval
+				interval_records: 0
+			}
+			if _ := bad_fixed.validate() {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bad_ad := workflow.CheckpointConfig{
+				policy:                .adaptive_cost
+				cost_ratio_bps:        10_000
+				record_overhead_bytes: 128
+				min_records_between:   8
+				max_records_between:   4
+			}
+			if _ := bad_ad.validate() {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			cfg := wfd_cfg(mono, 1)
+			mut r := workflow.start_memory(cfg)!
+			defer {
+				r.destroy()
+			}
+			j_before = i64(r.journal_size_bytes())
+			mc := r.maybe_checkpoint()!
+			j_after = i64(r.journal_size_bytes())
+			st := r.checkpoint_stats()
+			int_out = i64(st.checkpoints_completed)
+			bool_out = cfg.checkpoint.policy == .manual && st.policy == .manual
+			bool_sec = mc.status == .not_needed && st.last_checkpoint_seq == 0
+		}
+		'wf_adaptive_parity' {
+			n_steps := int(ctx.when_int(case_id, 'int_arg')!)
+			mut clk_m := clock.new_manual_clock(clock.now_utc(), 1_000_000)!
+			defer {
+				clk_m.destroy()
+			}
+			mono_m := clk_m.monotonic_source()!
+			cfg_m := wfd_cfg(mono_m, 1)
+			mut rm := workflow.start_memory(cfg_m)!
+			defer {
+				rm.destroy()
+			}
+
+			mut clk_a := clock.new_manual_clock(clock.now_utc(), 1_000_000)!
+			defer {
+				clk_a.destroy()
+			}
+			mono_a := clk_a.monotonic_source()!
+			cfg_a := workflow.RunConfig{
+				...wfd_cfg(mono_a, 1)
+				checkpoint: workflow.CheckpointConfig{
+					policy:                   .adaptive_cost
+					compact_after_checkpoint: true
+					cost_ratio_bps:           10_000
+					record_overhead_bytes:    128
+					min_records_between:      4
+				}
+			}
+			mut ra := workflow.start_memory(cfg_a)!
+			j_before = i64(ra.journal_size_bytes())
+			mut bctx_bg := bctx.background()
+			mut wc_m := &WfDurableCtx{}
+			mut wc_a := &WfDurableCtx{}
+			defer {
+				unsafe {
+					free(wc_m)
+					free(wc_a)
+				}
+			}
+			for i in 0 .. n_steps {
+				inp := [u8(i & 0xff), u8((i * 7 + 3) & 0xff), u8(`p`)]
+				key := 'ak-${i}'
+				spec := workflow.StepSpec{
+					step_name:       'work'
+					idempotency_key: key
+					idempotency:     .deduplicated_key
+					effect_id:       u64(i + 1)
+					input:           inp
+					retry_match:     .never_retry
+				}
+				mut om := rm.execute_step(mut bctx_bg, spec, wfd_step_cb, voidptr(wc_m))!
+				om.destroy()
+				mut oa := ra.execute_step(mut bctx_bg, spec, wfd_step_cb, voidptr(wc_a))!
+				oa.destroy()
+				unsafe {
+					inp.free()
+					key.free()
+				}
+			}
+			st_a := ra.checkpoint_stats()
+			bool_sec = st_a.checkpoints_completed >= 1 && st_a.compactions_completed >= 1
+				&& st_a.last_checkpoint_seq > 0
+			j_after = i64(ra.journal_size_bytes()) + i64(st_a.total_snapshot_bytes_written)
+
+			mut raw := []u8{len: int(ra.journal_size_bytes())}
+			defer {
+				unsafe { raw.free() }
+			}
+			n := ra.copy_journal_bytes_into(mut raw)!
+			ra.destroy()
+
+			mut ra2 := workflow.resume_memory_from_bytes(raw[..n], cfg_a)!
+			defer {
+				ra2.destroy()
+			}
+			mut all_match := ra2.stats().steps_succeeded == rm.stats().steps_succeeded
+			for i in 0 .. n_steps {
+				key := 'ak-${i}'
+				r_m := rm.step_receipt(key) or {
+					all_match = false
+					unsafe { key.free() }
+					break
+				}
+				r_a := ra2.step_receipt(key) or {
+					all_match = false
+					unsafe { key.free() }
+					break
+				}
+				if r_m.status != r_a.status || r_m.attempt != r_a.attempt
+					|| r_m.effect_id != r_a.effect_id || r_m.error_code != r_a.error_code
+					|| r_m.result_payload.len != r_a.result_payload.len {
+					all_match = false
+				} else {
+					for bi in 0 .. r_m.result_payload.len {
+						if r_m.result_payload[bi] != r_a.result_payload[bi] {
+							all_match = false
+						}
+					}
+				}
+				unsafe { key.free() }
+			}
+			bool_out = all_match && wc_a.calls == n_steps && wc_m.calls == n_steps
+			int_out = i64(ra2.stats().steps_succeeded)
+			text_out = 'adaptive-parity'.clone()
+		}
+		'wf_ckpt_fault_isol' {
+			tmp_dir := os.temp_dir()
+			path := '${tmp_dir}${os.path_separator}state_drift_ckpt_sync_fault.wfj'
+			unsafe { tmp_dir.free() }
+			if os.exists(path) {
+				os.rm(path)!
+			}
+			defer {
+				if os.exists(path) {
+					os.rm(path) or { errors.destroy_error(err) }
+				}
+				unsafe { path.free() }
+			}
+			mut clk := clock.new_manual_clock(clock.now_utc(), 5000)!
+			defer {
+				clk.destroy()
+			}
+			mono := clk.monotonic_source()!
+			cfg := workflow.RunConfig{
+				...wfd_cfg(mono, 1)
+				journal:    journal.JournalConfig{
+					durability:       .fsync_data
+					checksum:         .crc32c
+					recovery:         .strict_fail
+					max_record_bytes: 8192
+					max_total_bytes:  65536
+				}
+				checkpoint: workflow.CheckpointConfig{
+					policy:                   .adaptive_cost
+					compact_after_checkpoint: true
+					cost_ratio_bps:           10_000
+					record_overhead_bytes:    256
+					min_records_between:      2
+				}
+			}
+			mut r := workflow.start_file(path, cfg)!
+			j_before = i64(r.journal_size_bytes())
+			// Sync ops: 1=step_dispatched, 2=step_completed, 3=snapshot()!
+			r.set_journal_fault(pages.FaultSpec{
+				kind:      .io_sync_error
+				lifetime:  .one_shot
+				after_ops: 3
+			})!
+			mut bctx_bg := bctx.background()
+			mut wc := &WfDurableCtx{}
+			defer {
+				unsafe { free(wc) }
+			}
+			inp := 'committed'.bytes()
+			defer {
+				unsafe { inp.free() }
+			}
+			spec := workflow.StepSpec{
+				step_name:       'charge'
+				idempotency_key: 'k-sync-1'
+				idempotency:     .non_idempotent
+				input:           inp
+				retry_match:     .never_retry
+			}
+			mut o1 := r.execute_step(mut bctx_bg, spec, wfd_step_cb, voidptr(wc))!
+			j_after = i64(r.journal_size_bytes())
+			st := r.checkpoint_stats()
+			int_sec = i64(o1.checkpoint.error_code)
+			int_tert = i64(st.records_since_checkpoint)
+			bool_out = o1.disposition == .executed && o1.checkpoint.status == .failed
+				&& st.last_checkpoint_seq == 0 && st.checkpoints_failed == 1
+				&& r.status() == .running
+			o1.destroy()
+			// Replay on live fenced handle must return .replayed with 0 extra calls,
+			// while a NEW step append fails pre-dispatch (70111) with 0 extra calls!
+			mut o1_live := r.execute_step(mut bctx_bg, spec, wfd_step_cb, voidptr(wc))!
+			live_rep := o1_live.replayed
+			o1_live.destroy()
+			mut fenced_err := 0
+			if mut o_bad := r.execute_step(mut bctx_bg, workflow.StepSpec{
+				step_name:       'after'
+				idempotency_key: 'k-after-fence'
+				idempotency:     .non_idempotent
+				input:           inp
+				retry_match:     .never_retry
+			}, wfd_step_cb, voidptr(wc)) {
+				o_bad.destroy()
+			} else {
+				fenced_err = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			r.destroy()
+
+			mut r2 := workflow.resume_file(path, cfg)!
+			defer {
+				r2.destroy()
+			}
+			mut o1_f := r2.execute_step(mut bctx_bg, spec, wfd_step_cb, voidptr(wc))!
+			defer {
+				o1_f.destroy()
+			}
+			bool_sec = live_rep && fenced_err == workflow.err_io_failed && o1_f.replayed
+				&& r2.status() == .running
+			int_out = i64(wc.calls)
+			text_out = o1_f.payload_view().bytestr()
+		}
+		'wf_compact_fault_fixed' {
+			fix_interval := u64(ctx.when_int(case_id, 'int_limit')!)
+			mut clk := clock.new_manual_clock(clock.now_utc(), 5000)!
+			defer {
+				clk.destroy()
+			}
+			mono := clk.monotonic_source()!
+			cfg_ad := workflow.RunConfig{
+				...wfd_cfg(mono, 1)
+				checkpoint: workflow.CheckpointConfig{
+					policy:                   .adaptive_cost
+					compact_after_checkpoint: true
+					cost_ratio_bps:           10_000
+					record_overhead_bytes:    256
+					min_records_between:      2
+				}
+			}
+			mut r := workflow.start_memory(cfg_ad)!
+			defer {
+				r.destroy()
+			}
+			j_before = i64(r.journal_size_bytes())
+			// Write ops: 1=disp, 2=comp, 3=snap, 4=compact!
+			r.set_journal_fault(pages.FaultSpec{
+				kind:      .io_write_error
+				lifetime:  .one_shot
+				after_ops: 4
+			})!
+			mut bctx_bg := bctx.background()
+			mut wc := &WfDurableCtx{}
+			defer {
+				unsafe { free(wc) }
+			}
+			inp := [u8(`f`), `x`]
+			defer {
+				unsafe { inp.free() }
+			}
+			mut o1 := r.execute_step(mut bctx_bg, workflow.StepSpec{
+				step_name:       's1'
+				idempotency_key: 'kc-1'
+				idempotency:     .deduplicated_key
+				input:           inp
+				retry_match:     .never_retry
+			}, wfd_step_cb, voidptr(wc))!
+			st_c := r.checkpoint_stats()
+			int_sec = i64(o1.checkpoint.error_code)
+			bool_out = o1.disposition == .executed && o1.checkpoint.status == .compact_failed
+				&& o1.checkpoint.checkpoint_seq > 0
+				&& st_c.last_checkpoint_seq == o1.checkpoint.checkpoint_seq
+				&& st_c.records_since_checkpoint == 0 && st_c.compactions_failed == 1
+			o1.destroy()
+			j_after = i64(r.journal_size_bytes())
+
+			// Part B: fixed_interval cadence + reopen continuity.
+			cfg_fix := workflow.RunConfig{
+				...wfd_cfg(mono, 1)
+				checkpoint: workflow.CheckpointConfig{
+					policy:                   .fixed_interval
+					compact_after_checkpoint: true
+					interval_records:         fix_interval
+				}
+			}
+			mut rf := workflow.start_memory(cfg_fix)!
+			for i in 0 .. 4 {
+				key := 'fk-${i}'
+				mut of := rf.execute_step(mut bctx_bg, workflow.StepSpec{
+					step_name:       'sf'
+					idempotency_key: key
+					idempotency:     .deduplicated_key
+					input:           inp
+					retry_match:     .never_retry
+				}, wfd_step_cb, voidptr(wc))!
+				of.destroy()
+				unsafe { key.free() }
+			}
+			st_f := rf.checkpoint_stats()
+			int_out = i64(st_f.checkpoints_completed)
+			mut raw := []u8{len: int(rf.journal_size_bytes())}
+			defer {
+				unsafe { raw.free() }
+			}
+			n := rf.copy_journal_bytes_into(mut raw)!
+			rf.destroy()
+			mut rf2 := workflow.resume_memory_from_bytes(raw[..n], cfg_fix)!
+			defer {
+				rf2.destroy()
+			}
+			bool_sec = rf2.stats().steps_succeeded == 4
+				&& rf2.checkpoint_stats().last_checkpoint_seq == st_f.last_checkpoint_seq
+			text_out = 'fixed-ok'.clone()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -472,6 +820,10 @@ fn test_state_workflow_durable_contract() ! {
 		'workflow-saga-compensation-lifo-and-resume-idempotency',
 		'workflow-compensation-crash-uncertain-and-reconcile',
 		'workflow-checkpoint-compact-and-reopen-continuity',
+		'workflow-checkpoint-policy-config-validation-and-manual-zero-drift',
+		'workflow-adaptive-cost-checkpoint-compaction-and-reopen-parity',
+		'workflow-post-commit-checkpoint-fault-preserves-committed-step',
+		'workflow-adaptive-snapshot-ok-compact-fault-and-fixed-interval',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'state-workflow-durable'

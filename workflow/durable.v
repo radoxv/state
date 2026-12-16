@@ -48,9 +48,7 @@ pub fn (r &Run) next_timer_due_ns() ?u64 {
 	return min_ns
 }
 
-// schedule_timer persists a user monotonic timer firing at now_ns + delay_ns and returns fire_at_ns.
-// Re-scheduling the same timer_id with identical delay_ns returns its original fire_at_ns idempotently.
-pub fn (mut r Run) schedule_timer(mut ctx bctx.Context, timer_id string, delay_ns u64) !u64 {
+fn (mut r Run) schedule_timer_internal(mut ctx bctx.Context, timer_id string, delay_ns u64) !(u64, CheckpointOutcome) {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized workflow run')
 	}
@@ -70,7 +68,9 @@ pub fn (mut r Run) schedule_timer(mut ctx bctx.Context, timer_id string, delay_n
 	idx := r.find_timer_idx(timer_id)
 	if idx >= 0 {
 		if r.timers[idx].delay_ns == delay_ns {
-			return r.timers[idx].fire_at_ns
+			return r.timers[idx].fire_at_ns, CheckpointOutcome{
+				status: .not_needed
+			}
 		}
 		return errors.new_literal(err_timer_conflict, .conflict, 'timer already exists with different delay_ns')
 	}
@@ -89,6 +89,7 @@ pub fn (mut r Run) schedule_timer(mut ctx bctx.Context, timer_id string, delay_n
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'timer sequence overflow')
 	}
+	r.timer_index.ensure_timer_cap(r.timers, r.timers.len + 1)!
 	rec := WfRecord{
 		kind:            .timer_scheduled
 		timer_id:        timer_id
@@ -99,14 +100,27 @@ pub fn (mut r Run) schedule_timer(mut ctx bctx.Context, timer_id string, delay_n
 	}
 	_ = r.append_wf_record(rec)!
 	r.last_observed_now_ns = now_ns
+	th := wf_hash_str(timer_id)
+	new_tidx := r.timers.len
 	r.timers << TimerEntry{
 		timer_id:   timer_id.clone()
+		id_hash:    th
 		timer_seq:  r.next_timer_seq
 		delay_ns:   delay_ns
 		fire_at_ns: fire_at_ns
 		status:     .pending
 	}
+	wf_insert_bucket(mut r.timer_index.buckets, th, new_tidx)
+	r.wfs1_timers_bytes = sat_add_u64(r.wfs1_timers_bytes, wfs1_timer_entry_len(&r.timers[new_tidx]))
 	r.next_timer_seq = next_seq
+	ckpt := r.evaluate_and_run_checkpoint()
+	return fire_at_ns, ckpt
+}
+
+// schedule_timer persists a user monotonic timer firing at now_ns + delay_ns and returns fire_at_ns.
+// Re-scheduling the same timer_id with identical delay_ns returns its original fire_at_ns idempotently.
+pub fn (mut r Run) schedule_timer(mut ctx bctx.Context, timer_id string, delay_ns u64) !u64 {
+	fire_at_ns, _ := r.schedule_timer_internal(mut ctx, timer_id, delay_ns)!
 	return fire_at_ns
 }
 
@@ -144,6 +158,7 @@ pub fn (mut r Run) cancel_timer(mut ctx bctx.Context, timer_id string) ! {
 	_ = r.append_wf_record(rec)!
 	r.last_observed_now_ns = now_ns
 	r.timers[idx].status = .canceled
+	_ = r.evaluate_and_run_checkpoint()
 }
 
 // poll_timers fires all pending user timers due at or before clock.now_ns() in deterministic order.
@@ -222,15 +237,22 @@ pub fn (mut r Run) poll_timers(mut ctx bctx.Context) !TimerPollReport {
 			fired_ids << r.timers[idx].timer_id.clone()
 		}
 	}
+	ckpt := if fired_ids.len > 0 {
+		r.evaluate_and_run_checkpoint()
+	} else {
+		CheckpointOutcome{
+			status: .not_needed
+		}
+	}
 	ok = true
 	return TimerPollReport{
 		fired_count: fired_ids.len
+		checkpoint:  ckpt
 		fired_ids:   fired_ids
 	}
 }
 
-// register_compensation durably appends a saga compensation action to the LIFO stack.
-pub fn (mut r Run) register_compensation(mut ctx bctx.Context, spec CompensationSpec) ! {
+fn (mut r Run) register_compensation_internal(mut ctx bctx.Context, spec CompensationSpec) !CheckpointOutcome {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized workflow run')
 	}
@@ -259,7 +281,9 @@ pub fn (mut r Run) register_compensation(mut ctx bctx.Context, spec Compensation
 		existing := &r.compensations[idx]
 		if existing.idempotency == spec.idempotency && existing.target == spec.target
 			&& bytes_equal_wf(existing.payload, spec.payload) {
-			return
+			return CheckpointOutcome{
+				status: .not_needed
+			}
 		}
 		return errors.new_literal(err_nondeterministic_replay, .conflict, 'conflicting compensation registration')
 	}
@@ -274,6 +298,7 @@ pub fn (mut r Run) register_compensation(mut ctx bctx.Context, spec Compensation
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'compensation sequence overflow')
 	}
+	r.comp_index.ensure_comp_cap(r.compensations, r.compensations.len + 1)!
 	rec := WfRecord{
 		kind:            .comp_registered
 		comp_seq:        r.next_comp_seq
@@ -285,15 +310,26 @@ pub fn (mut r Run) register_compensation(mut ctx bctx.Context, spec Compensation
 	}
 	_ = r.append_wf_record(rec)!
 	r.last_observed_now_ns = now_ns
+	ch := wf_hash_str(spec.idempotency_key)
+	new_cidx := r.compensations.len
 	r.compensations << CompEntry{
 		comp_seq:        r.next_comp_seq
 		idempotency_key: spec.idempotency_key.clone()
+		key_hash:        ch
 		idempotency:     spec.idempotency
 		target:          spec.target.clone()
 		payload:         clone_bytes_wf(spec.payload)
 		status:          .registered
 	}
+	wf_insert_bucket(mut r.comp_index.buckets, ch, new_cidx)
+	r.wfs1_comps_bytes = sat_add_u64(r.wfs1_comps_bytes, wfs1_comp_entry_len(&r.compensations[new_cidx]))
 	r.next_comp_seq = next_seq
+	return r.evaluate_and_run_checkpoint()
+}
+
+// register_compensation durably appends a saga compensation action to the LIFO stack.
+pub fn (mut r Run) register_compensation(mut ctx bctx.Context, spec CompensationSpec) ! {
+	_ = r.register_compensation_internal(mut ctx, spec)!
 }
 
 // reconcile_compensation explicitly resolves an .uncertain saga compensation.
@@ -340,6 +376,7 @@ pub fn (mut r Run) reconcile_compensation(mut ctx bctx.Context, idempotency_key 
 		r.compensations[idx].status = .registered
 	}
 	r.resolve_reconciliation_status()
+	_ = r.evaluate_and_run_checkpoint()
 }
 
 // compensate executes pending saga compensations strictly in reverse (LIFO) order.
@@ -356,6 +393,9 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 			executed_count: 0
 			skipped_count:  r.compensations.len
 			total_count:    r.compensations.len
+			checkpoint:     CheckpointOutcome{
+				status: .not_needed
+			}
 		}
 	}
 	if r.status_val == .awaiting_reconciliation {
@@ -484,10 +524,12 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 	_ = r.append_wf_record(done_rec)!
 	r.last_observed_now_ns = end_now
 	r.status_val = .compensated
+	ckpt := r.evaluate_and_run_checkpoint()
 	return CompensationReport{
 		executed_count: executed
 		skipped_count:  skipped
 		total_count:    r.compensations.len
+		checkpoint:     ckpt
 	}
 }
 
@@ -499,19 +541,7 @@ pub fn (mut r Run) checkpoint() !u64 {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	mut buf := []u8{len: int(r.journal_cfg.max_record_bytes)}
-	defer {
-		unsafe {
-			if buf.cap > 0 {
-				buf.free()
-			}
-		}
-	}
-	n := encode_wfs1_into(mut buf, r.as_config(), r)!
-	mut snap := r.j.snapshot(buf[..n]) or { return map_journal_err(err) }
-	snap_seq := snap.at_seq()
-	snap.destroy()
-	r.last_checkpoint_seq = snap_seq
+	snap_seq, _, _ := r.checkpoint_internal()!
 	return snap_seq
 }
 
@@ -523,12 +553,6 @@ pub fn (mut r Run) compact() !u64 {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
-	if r.last_checkpoint_seq == 0 {
-		return errors.new_literal(err_invalid_state, .conflict, 'cannot compact workflow without checkpoint')
-	}
-	floor_seq := memory.checked_add_u64(r.last_checkpoint_seq, 1) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_overflow, .invalid_input, 'compact sequence overflow')
-	}
-	return r.j.compact_before(floor_seq) or { return map_journal_err(err) }
+	reclaimed, _ := r.compact_internal()!
+	return reclaimed
 }

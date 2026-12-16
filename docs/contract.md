@@ -7,7 +7,7 @@ approved contracts. `.drift/config.toml` and both contracts start as drafts
 requiring explicit owner review and approval (`drift approve` is never executed
 by agents on the owner's behalf).
 
-## Contract Plan (4 Contracts / 30 Cases)
+## Contract Plan (4 Contracts / 34 Cases)
 
 All 4 contracts (each `<= 12` cases with disjoint `bind.code`) use the typed
 `state-api@1` profile (`.drift/profiles/state-api@1.toml`), where:
@@ -29,9 +29,9 @@ All 4 contracts (each `<= 12` cases with disjoint `bind.code`) use the typed
 | `.drift/contracts/state-core.toml` | `state` | `state.v`, `machine.v` | 11 |
 | `.drift/contracts/state-receipts.toml` | `state` | `receipt.v` | 3 |
 | `.drift/contracts/state-workflow-steps.toml` | `state.workflow` | `workflow/workflow.v` | 10 |
-| `.drift/contracts/state-workflow-durable.toml` | `state.workflow` | `workflow/durable.v`, `workflow/codec.v` | 6 |
+| `.drift/contracts/state-workflow-durable.toml` | `state.workflow` | `workflow/durable.v`, `workflow/codec.v`, `workflow/checkpoint.v` | 10 |
 
-## Case Scenario & Slot Mapping Registry (30 Cases)
+## Case Scenario & Slot Mapping Registry (34 Cases)
 
 ### `state-core` (11 Cases)
 
@@ -66,7 +66,7 @@ All 4 contracts (each `<= 12` cases with disjoint `bind.code`) use the typed
 - **`workflow-apply-state-effect-bridge-and-cancellation`:** Apply declarative `state.EffectView` items (`.command`, `.schedule_timer`, `.compensate`) via `Run.apply_effect` observing all 3 distinct `StepDisposition` outcomes (`items = ["executed", "timer_scheduled", "compensation_registered"]`, `int_output = 3`), `.unset` effect fails `int_tertiary = 70104`, and canceled `base.context.Context` fails `70106` (`.canceled`) with `int_secondary = 0` journal writes added.
 - **`workflow-zero-value-unset-policy-and-closed-rejected`:** Zero-value `Run{}` fails `70102` (`.invalid_input`), `.unset` `RunConfig` fails `int_output = 70101`, and closed `Run` fails `int_secondary = 70103`.
 
-### `state-workflow-durable` (6 Cases)
+### `state-workflow-durable` (10 Cases)
 
 - **`workflow-persistent-timers-survive-reopen-and-cancel`:** Schedule `t1` (`+50ms`) and `t2` (`+20ms`), cancel `t1`, reopen from journal bytes, advance `ManualClock` by `when.int_arg (30)` ms, `poll_timers` -> `ok = true`, `int_output = 1` fired, `items = ["t2"]`, `bool_output = true` (`t1` stayed `.canceled`), `bool_secondary = false` (`next_timer_due_ns` is `none`).
 - **`workflow-timer-idempotent-replay-and-conflict-rejected`:** Schedule `t1` (`delay_ns = 1000`), advance clock, re-call `schedule_timer("t1", 1000)` -> returns original `fire_at_ns` idempotently (`bool_output = true`, `int_output = 2000`); calling `schedule_timer("t1", 2000)` fails `70116` (`.conflict`), and `cancel_timer("missing")` fails `int_secondary = 70116`.
@@ -74,3 +74,7 @@ All 4 contracts (each `<= 12` cases with disjoint `bind.code`) use the typed
 - **`workflow-saga-compensation-lifo-and-resume-idempotency`:** Register `when.samples = ["c1", "c2", "c3"]`, fail handler on `c2` after `c3` completes -> returns `int_secondary = 70114` while status stays `.compensating` (`bool_secondary = true`); reopen and call `compensate` again -> skips completed `c3`, runs `c2` then `c1` strictly in LIFO order `items = ["c3", "c2", "c1"]`, transitions to `.compensated` (`bool_output = true`), and calling `compensate` again is a 0-callback no-op (`int_output = 3` total executions).
 - **`workflow-compensation-crash-uncertain-and-reconcile`:** Inject write fault on `comp_completed` after `comp_dispatched` -> fails `int_secondary = 70111`; reopen under `.mark_uncertain` refuses blind `compensate` with `70112` (`.conflict`, `int_output = 1` callback total); explicit `reconcile_compensation(key, .succeeded, 0)` resolves cleanly (`bool_output = true`), and calling `compensate` on a `.completed` run fails `int_tertiary = 70109`.
 - **`workflow-checkpoint-compact-and-reopen-continuity`:** Calling `compact()` before any `checkpoint()` fails `int_secondary = 70109`; execute `s1`, `checkpoint()`, `compact()` (verifying journal shrinks, `bool_output = true`), append post-checkpoint step `s2`, reopen from compacted journal bytes, replay `s1` (`0` extra calls, `int_output = 2` total), `complete("done")` -> `ok = true`, `bool_secondary = true` (`journal_last_seq` strictly advanced), `text_output = "done"`.
+- **`workflow-checkpoint-policy-config-validation-and-manual-zero-drift`:** `.unset` `CheckpointPolicy` fails `70101` (`.invalid_input`), `.fixed_interval` with `interval_records = 0` fails `int_secondary = 70101`, `.adaptive_cost` with `max_records_between < min_records_between` fails `int_tertiary = 70101`; omitting `RunConfig.checkpoint` defaults to `.manual` (`bool_output = true`), `maybe_checkpoint()` returns `.not_needed` with `int_output = 0` checkpoints completed and `last_checkpoint_seq == 0` (`bool_secondary = true`, `writes = []`).
+- **`workflow-adaptive-cost-checkpoint-compaction-and-reopen-parity`:** Execute `when.int_arg (12)` steps under `CheckpointPolicy.adaptive_cost` (`compact_after_checkpoint = true`, `cost_ratio_bps = 10000`, `record_overhead_bytes = 128`, `min_records_between = 4`) and reopen via `resume_memory_from_bytes` -> automatic checkpoints + compactions fire (`bool_secondary = true`), every step receipt matches `.manual` reference bit-for-bit with `int_output = 12` steps succeeded and 0 extra callbacks (`bool_output = true`, `text_output = "adaptive-parity"`).
+- **`workflow-post-commit-checkpoint-fault-preserves-committed-step`:** Under file-backed `.fsync_data` with `CheckpointPolicy.adaptive_cost`, inject `io_sync_error` on the post-commit `snapshot()` sync right after `step_completed` commits -> `execute_step` still returns `ok = true` with `disposition == .executed`, `checkpoint.status == .failed`, `int_secondary = 70111`, `last_checkpoint_seq == 0`, `records_since_checkpoint == 3` (`int_tertiary = 3`, NOT reset), `status() == .running` (`bool_output = true`), and BOTH live replay AND `resume_file` reopen recover the committed step as `.replayed` with `int_output = 1` total callback (`bool_secondary = true`, `text_output = "committed"`).
+- **`workflow-adaptive-snapshot-ok-compact-fault-and-fixed-interval`:** Inject `io_write_error` on post-commit `compact()` after `snapshot()` succeeds under `.adaptive_cost` -> `execute_step` returns `ok = true`, `checkpoint.status == .compact_failed`, `int_secondary = 70111`, `last_checkpoint_seq` advances, `records_since_checkpoint == 0`, `compactions_failed == 1` (`bool_output = true`); under `.fixed_interval` (`interval_records = when.int_limit (4)`), 4 steps trigger `int_output = 2` compacted checkpoints and reopen cleanly (`bool_secondary = true`, `text_output = "fixed-ok"`).

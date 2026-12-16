@@ -11,6 +11,10 @@ import state
 pub const workflow_record_magic = [u8(`W`), `F`, `J`, `1`]!
 pub const workflow_snapshot_magic = [u8(`W`), `F`, `S`, `1`]!
 pub const workflow_format_version = u16(1)
+const workflow_snapshot_version_v2 = u16(2)
+const wfs_flag_had_comp_started = u8(1)
+const wfs_flag_had_run_failed = u8(2)
+const wfs_flag_valid_mask = u8(3)
 
 fn workflow_codec_limits(cfg RunConfig) !codec.Limits {
 	total_elems_a := memory.checked_add_u64(u64(cfg.max_steps), u64(cfg.max_timers)) or {
@@ -71,6 +75,7 @@ struct StepEntry {
 mut:
 	step_name        string
 	idempotency_key  string
+	key_hash         u64
 	idempotency      StepIdempotency
 	effect_id        u64
 	input            []u8
@@ -104,6 +109,7 @@ fn (mut e StepEntry) destroy() {
 struct TimerEntry {
 mut:
 	timer_id   string
+	id_hash    u64
 	timer_seq  u64
 	delay_ns   u64
 	fire_at_ns u64
@@ -123,6 +129,7 @@ struct CompEntry {
 mut:
 	comp_seq        u64
 	idempotency_key string
+	key_hash        u64
 	idempotency     StepIdempotency
 	target          string
 	payload         []u8
@@ -221,6 +228,8 @@ mut:
 	clock_epoch          u64
 	last_observed_now_ns u64
 	status               RunStatus
+	had_comp_started     bool
+	had_run_failed       bool
 	next_timer_seq       u64
 	next_comp_seq        u64
 	run_error_code       i32
@@ -720,7 +729,7 @@ fn encode_wfs1_into(mut buf []u8, cfg RunConfig, r &Run) !int {
 	w.write_u8(workflow_snapshot_magic[1]) or { return map_codec_err(err) }
 	w.write_u8(workflow_snapshot_magic[2]) or { return map_codec_err(err) }
 	w.write_u8(workflow_snapshot_magic[3]) or { return map_codec_err(err) }
-	w.write_u16_le(workflow_format_version) or { return map_codec_err(err) }
+	w.write_u16_le(workflow_snapshot_version_v2) or { return map_codec_err(err) }
 
 	write_wf_str(mut w, r.run_id_str) or { return map_codec_err(err) }
 	write_wf_str(mut w, r.workflow_name_str) or { return map_codec_err(err) }
@@ -729,6 +738,14 @@ fn encode_wfs1_into(mut buf []u8, cfg RunConfig, r &Run) !int {
 	w.write_u64_le(r.clock_epoch_val) or { return map_codec_err(err) }
 	w.write_u64_le(r.last_observed_now_ns) or { return map_codec_err(err) }
 	w.write_u8(u8(r.status_val)) or { return map_codec_err(err) }
+	mut run_flags := u8(0)
+	if r.had_comp_started {
+		run_flags |= wfs_flag_had_comp_started
+	}
+	if r.had_run_failed {
+		run_flags |= wfs_flag_had_run_failed
+	}
+	w.write_u8(run_flags) or { return map_codec_err(err) }
 	w.write_u64_le(r.next_timer_seq) or { return map_codec_err(err) }
 	w.write_u64_le(r.next_comp_seq) or { return map_codec_err(err) }
 	w.write_i32(i32(r.run_error_code)) or { return map_codec_err(err) }
@@ -745,6 +762,7 @@ fn encode_wfs1_into(mut buf []u8, cfg RunConfig, r &Run) !int {
 		w.write_u32_le(st.attempt) or { return map_codec_err(err) }
 		w.write_u8(u8(st.status)) or { return map_codec_err(err) }
 		w.write_i32(i32(st.error_code)) or { return map_codec_err(err) }
+		w.write_u8(if st.has_rng_state { u8(1) } else { u8(0) }) or { return map_codec_err(err) }
 		w.write_u64_le(st.rng_state) or { return map_codec_err(err) }
 		w.write_u64_le(st.next_retry_at_ns) or { return map_codec_err(err) }
 		w.write_length_prefixed(st.result_payload) or { return map_codec_err(err) }
@@ -794,7 +812,7 @@ fn read_wfs1_header(mut r codec.Reader) !Wfs1Header {
 	}
 }
 
-fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, mut se StepEntry) ! {
+fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, snap_ver u16, mut se StepEntry) ! {
 	se.step_name = read_wf_str_owned(mut r, cfg.max_id_bytes) or { return map_codec_err(err) }
 	se.idempotency_key = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
 		return map_codec_err(err)
@@ -807,8 +825,17 @@ fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, mut se StepEntry) ! 
 	rs_raw := r.read_u8() or { return map_codec_err(err) }
 	se.status = decode_receipt_status(rs_raw)!
 	se.error_code = int(r.read_i32() or { return map_codec_err(err) })
-	se.rng_state = r.read_u64_le() or { return map_codec_err(err) }
-	se.has_rng_state = (se.status == .failed_retryable)
+	if snap_ver >= workflow_snapshot_version_v2 {
+		has_rng_raw := r.read_u8() or { return map_codec_err(err) }
+		if has_rng_raw > 1 {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 has_rng_state flag')
+		}
+		se.has_rng_state = (has_rng_raw == 1)
+		se.rng_state = r.read_u64_le() or { return map_codec_err(err) }
+	} else {
+		se.rng_state = r.read_u64_le() or { return map_codec_err(err) }
+		se.has_rng_state = (se.status == .failed_retryable)
+	}
 	se.next_retry_at_ns = r.read_u64_le() or { return map_codec_err(err) }
 	se.result_payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
 		return map_codec_err(err)
@@ -816,11 +843,12 @@ fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, mut se StepEntry) ! 
 	if se.step_name == '' || se.idempotency_key == '' || se.attempt == 0 {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 step entry')
 	}
+	se.key_hash = wf_hash_str(se.idempotency_key)
 }
 
-fn decode_wfs1_step(mut r codec.Reader, cfg RunConfig) !StepEntry {
+fn decode_wfs1_step(mut r codec.Reader, cfg RunConfig, snap_ver u16) !StepEntry {
 	mut se := StepEntry{}
-	decode_wfs1_step_body(mut r, cfg, mut se) or {
+	decode_wfs1_step_body(mut r, cfg, snap_ver, mut se) or {
 		se.destroy()
 		return err
 	}
@@ -837,6 +865,7 @@ fn decode_wfs1_timer_body(mut r codec.Reader, cfg RunConfig, mut te TimerEntry) 
 	if te.timer_id == '' || te.timer_seq == 0 {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 timer entry')
 	}
+	te.id_hash = wf_hash_str(te.timer_id)
 }
 
 fn decode_wfs1_timer(mut r codec.Reader, cfg RunConfig) !TimerEntry {
@@ -866,6 +895,7 @@ fn decode_wfs1_comp_body(mut r codec.Reader, cfg RunConfig, mut ce CompEntry) ! 
 	if ce.comp_seq == 0 || ce.idempotency_key == '' || ce.target == '' {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 comp entry')
 	}
+	ce.key_hash = wf_hash_str(ce.idempotency_key)
 }
 
 fn decode_wfs1_comp(mut r codec.Reader, cfg RunConfig) !CompEntry {
@@ -877,7 +907,126 @@ fn decode_wfs1_comp(mut r codec.Reader, cfg RunConfig) !CompEntry {
 	return ce
 }
 
-fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot) ! {
+fn decode_wfs1_steps(mut r codec.Reader, cfg RunConfig, snap_ver u16, mut snap WfSnapshot, step_count int) ! {
+	if step_count == 0 {
+		return
+	}
+	step_cap := wf_next_index_cap(step_count, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 step index capacity overflow')
+	}
+	mut buckets := []int{len: step_cap, cap: step_cap, init: -1}
+	defer {
+		unsafe {
+			if buckets.cap > 0 {
+				buckets.free()
+			}
+		}
+	}
+	for _ in 0 .. step_count {
+		se := decode_wfs1_step(mut r, cfg, snap_ver)!
+		if wf_find_step_in_buckets(buckets, snap.steps, se.idempotency_key, se.key_hash) >= 0 {
+			mut bad := se
+			bad.destroy()
+			return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate step key in WFS1')
+		}
+		last_idx := snap.steps.len
+		snap.steps << se
+		wf_insert_bucket(mut buckets, se.key_hash, last_idx)
+	}
+}
+
+fn decode_wfs1_timers(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot, timer_count int) !u64 {
+	if timer_count == 0 {
+		return 0
+	}
+	t_cap := wf_next_index_cap(timer_count, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 timer index capacity overflow')
+	}
+	mut id_buckets := []int{len: t_cap, cap: t_cap, init: -1}
+	defer {
+		unsafe {
+			if id_buckets.cap > 0 {
+				id_buckets.free()
+			}
+		}
+	}
+	mut seq_buckets := []int{len: t_cap, cap: t_cap, init: -1}
+	defer {
+		unsafe {
+			if seq_buckets.cap > 0 {
+				seq_buckets.free()
+			}
+		}
+	}
+	mut max_timer_seq := u64(0)
+	for _ in 0 .. timer_count {
+		te := decode_wfs1_timer(mut r, cfg)!
+		seq_h := wf_hash_u64(te.timer_seq)
+		if wf_find_timer_in_buckets(id_buckets, snap.timers, te.timer_id, te.id_hash) >= 0
+			|| wf_find_timer_seq_in_buckets(seq_buckets, snap.timers, te.timer_seq, seq_h) >= 0 {
+			mut bad := te
+			bad.destroy()
+			return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate timer id or seq in WFS1')
+		}
+		if te.timer_seq > max_timer_seq {
+			max_timer_seq = te.timer_seq
+		}
+		last_idx := snap.timers.len
+		snap.timers << te
+		wf_insert_bucket(mut id_buckets, te.id_hash, last_idx)
+		wf_insert_bucket(mut seq_buckets, seq_h, last_idx)
+	}
+	return max_timer_seq
+}
+
+fn decode_wfs1_comps(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot, comp_count int) !u64 {
+	if comp_count == 0 {
+		return 0
+	}
+	c_cap := wf_next_index_cap(comp_count, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 comp index capacity overflow')
+	}
+	mut key_buckets := []int{len: c_cap, cap: c_cap, init: -1}
+	defer {
+		unsafe {
+			if key_buckets.cap > 0 {
+				key_buckets.free()
+			}
+		}
+	}
+	mut seq_buckets := []int{len: c_cap, cap: c_cap, init: -1}
+	defer {
+		unsafe {
+			if seq_buckets.cap > 0 {
+				seq_buckets.free()
+			}
+		}
+	}
+	mut max_comp_seq := u64(0)
+	for _ in 0 .. comp_count {
+		ce := decode_wfs1_comp(mut r, cfg)!
+		seq_h := wf_hash_u64(ce.comp_seq)
+		if wf_find_comp_in_buckets(key_buckets, snap.compensations, ce.idempotency_key, ce.key_hash) >= 0
+			|| wf_find_comp_seq_in_buckets(seq_buckets, snap.compensations, ce.comp_seq, seq_h) >= 0 {
+			mut bad := ce
+			bad.destroy()
+			return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate comp key or seq in WFS1')
+		}
+		if ce.comp_seq > max_comp_seq {
+			max_comp_seq = ce.comp_seq
+		}
+		last_idx := snap.compensations.len
+		snap.compensations << ce
+		wf_insert_bucket(mut key_buckets, ce.key_hash, last_idx)
+		wf_insert_bucket(mut seq_buckets, seq_h, last_idx)
+	}
+	return max_comp_seq
+}
+
+fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, snap_ver u16, mut snap WfSnapshot) ! {
 	snap.run_id = read_wf_str_owned(mut r, cfg.max_id_bytes) or { return map_codec_err(err) }
 	snap.workflow_name = read_wf_str_owned(mut r, cfg.max_id_bytes) or {
 		return map_codec_err(err)
@@ -888,6 +1037,17 @@ fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot) ! {
 	snap.last_observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
 	st_raw := r.read_u8() or { return map_codec_err(err) }
 	snap.status = decode_run_status(st_raw)!
+	if snap_ver >= workflow_snapshot_version_v2 {
+		flags_raw := r.read_u8() or { return map_codec_err(err) }
+		if (flags_raw & ~wfs_flag_valid_mask) != 0 {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 run flags')
+		}
+		snap.had_comp_started = (flags_raw & wfs_flag_had_comp_started) != 0
+		snap.had_run_failed = (flags_raw & wfs_flag_had_run_failed) != 0
+	} else {
+		snap.had_comp_started = (snap.status == .compensating)
+		snap.had_run_failed = (snap.status == .failed)
+	}
 	snap.next_timer_seq = r.read_u64_le() or { return map_codec_err(err) }
 	snap.next_comp_seq = r.read_u64_le() or { return map_codec_err(err) }
 	snap.run_error_code = r.read_i32() or { return map_codec_err(err) }
@@ -904,35 +1064,14 @@ fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot) ! {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 step count exceeds max_steps')
 	}
 	snap.steps = []StepEntry{cap: int(step_count)}
-	for _ in 0 .. int(step_count) {
-		snap.steps << decode_wfs1_step(mut r, cfg)!
-		last_idx := snap.steps.len - 1
-		for prev in 0 .. last_idx {
-			if snap.steps[prev].idempotency_key == snap.steps[last_idx].idempotency_key {
-				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate step key in WFS1')
-			}
-		}
-	}
+	decode_wfs1_steps(mut r, cfg, snap_ver, mut snap, int(step_count))!
 
 	timer_count := r.read_u32_le() or { return map_codec_err(err) }
 	if timer_count > u32(cfg.max_timers) {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 timer count exceeds max_timers')
 	}
 	snap.timers = []TimerEntry{cap: int(timer_count)}
-	mut max_timer_seq := u64(0)
-	for _ in 0 .. int(timer_count) {
-		snap.timers << decode_wfs1_timer(mut r, cfg)!
-		last_idx := snap.timers.len - 1
-		if snap.timers[last_idx].timer_seq > max_timer_seq {
-			max_timer_seq = snap.timers[last_idx].timer_seq
-		}
-		for prev in 0 .. last_idx {
-			if snap.timers[prev].timer_id == snap.timers[last_idx].timer_id
-				|| snap.timers[prev].timer_seq == snap.timers[last_idx].timer_seq {
-				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate timer id or seq in WFS1')
-			}
-		}
-	}
+	max_timer_seq := decode_wfs1_timers(mut r, cfg, mut snap, int(timer_count))!
 	if snap.next_timer_seq <= max_timer_seq {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid next_timer_seq in WFS1')
 	}
@@ -942,20 +1081,7 @@ fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot) ! {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 comp count exceeds max_compensations')
 	}
 	snap.compensations = []CompEntry{cap: int(comp_count)}
-	mut max_comp_seq := u64(0)
-	for _ in 0 .. int(comp_count) {
-		snap.compensations << decode_wfs1_comp(mut r, cfg)!
-		last_idx := snap.compensations.len - 1
-		if snap.compensations[last_idx].comp_seq > max_comp_seq {
-			max_comp_seq = snap.compensations[last_idx].comp_seq
-		}
-		for prev in 0 .. last_idx {
-			if snap.compensations[prev].idempotency_key == snap.compensations[last_idx].idempotency_key
-				|| snap.compensations[prev].comp_seq == snap.compensations[last_idx].comp_seq {
-				return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate comp key or seq in WFS1')
-			}
-		}
-	}
+	max_comp_seq := decode_wfs1_comps(mut r, cfg, mut snap, int(comp_count))!
 	if snap.next_comp_seq <= max_comp_seq {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid next_comp_seq in WFS1')
 	}
@@ -972,11 +1098,12 @@ fn decode_wfs1(raw []u8, cfg RunConfig) !WfSnapshot {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt_history, .corrupt, 'truncated WFS1 header')
 	}
-	if !hdr.magic_ok || hdr.version != workflow_format_version {
+	if !hdr.magic_ok
+		|| (hdr.version != workflow_format_version && hdr.version != workflow_snapshot_version_v2) {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 header')
 	}
 	mut snap := WfSnapshot{}
-	decode_wfs1_body(mut r, cfg, mut snap) or {
+	decode_wfs1_body(mut r, cfg, hdr.version, mut snap) or {
 		snap.destroy()
 		return err
 	}
