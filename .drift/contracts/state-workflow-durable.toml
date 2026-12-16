@@ -138,7 +138,7 @@ then.bool_secondary = true
 then.text_output = "fixed-ok"
 
 [approval]
-behavior_ref = "dr2b:4ad3ff06c417"
+behavior_ref = "dr2b:ea372e23df86"
 assurance_ref = "dr2a:7b8086de536a"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T16:02:27Z
+at = 2026-12-16T15:06:37Z
