@@ -830,3 +830,332 @@ fn test_machine_restore_id_ceiling_atomic() ! {
 	assert dst_m.has_seen_event('ok1')
 	assert !dst_m.has_seen_event('long-event-id-123')
 }
+
+struct ReentrantCtx {
+mut:
+	m                  state.Machine[AccountState, AccountCmd]
+	snap               state.Snapshot[AccountState]
+	has_m              bool
+	has_snap           bool
+	step_err_code      int
+	prune_err_code     int
+	restore_err_code   int
+	replay_err_code    int
+	fail_outer         bool
+	try_destroy        bool
+	in_invariant_check bool
+}
+
+fn reentrant_reducer(cur &AccountState, ev &state.Event[AccountCmd], mut fx state.EffectCollector, ud voidptr) !AccountState {
+	_ = fx
+	if ud != unsafe { nil } {
+		mut rc := unsafe { &ReentrantCtx(ud) }
+		if rc.has_m && !rc.in_invariant_check {
+			nested_ev := state.Event[AccountCmd]{
+				meta:    state.EventMeta{
+					seq:            ev.meta.seq + 10
+					schema_version: 1
+					event_id:       'nested-ev'
+				}
+				payload: AccountCmd{
+					delta: 99
+				}
+			}
+			if mut ntr := rc.m.step(nested_ev) {
+				ntr.destroy()
+			} else {
+				rc.step_err_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			if _ := rc.m.prune_dedup_before(100) {
+			} else {
+				rc.prune_err_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			if rc.has_snap {
+				if _ := rc.m.restore(&rc.snap) {
+				} else {
+					rc.restore_err_code = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+			}
+			empty_evs := []state.Event[AccountCmd]{}
+			if _ := rc.m.replay(empty_evs) {
+			} else {
+				rc.replay_err_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			if rc.try_destroy {
+				rc.m.destroy()
+			}
+		}
+		if rc.fail_outer {
+			return errors.new_literal(state.err_transition_rejected, .conflict, 'outer fail after reentrant attempt')
+		}
+	}
+	return AccountState{
+		balance: cur.balance + ev.payload.delta
+		tier:    cur.tier
+		active:  cur.active
+	}
+}
+
+fn reentrant_invariant(s &AccountState, ud voidptr) ! {
+	if s.balance < 0 {
+		return errors.new_literal(state.err_invariant_violated, .conflict, 'negative')
+	}
+	if ud != unsafe { nil } {
+		mut rc := unsafe { &ReentrantCtx(ud) }
+		if rc.has_m && rc.in_invariant_check {
+			nested_ev := state.Event[AccountCmd]{
+				meta:    state.EventMeta{
+					seq:            99
+					schema_version: 1
+					event_id:       'inv-nested'
+				}
+				payload: AccountCmd{
+					delta: 77
+				}
+			}
+			if mut ntr := rc.m.step(nested_ev) {
+				ntr.destroy()
+			} else {
+				rc.step_err_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			if rc.try_destroy {
+				rc.m.destroy()
+			}
+		}
+	}
+}
+
+fn test_config_capacity_representability_rejected() ! {
+	bad_tcfg := state.TransitionConfig{
+		schema_version:             1
+		invariant_policy:           .none
+		max_effects_per_transition: max_int
+		max_id_bytes:               64
+		max_effect_payload_bytes:   256
+	}
+	if _ := bad_tcfg.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	bad_mcfg_dedup := state.MachineConfig{
+		schema_version:             1
+		sequence_policy:            .strict_contiguous
+		duplicate_policy:           .reject
+		dedup_capacity_policy:      .reject_when_full
+		invariant_policy:           .none
+		max_dedup_ids:              max_int
+		max_effects_per_transition: 4
+		max_id_bytes:               64
+		max_effect_payload_bytes:   256
+	}
+	if _ := bad_mcfg_dedup.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	bad_mcfg_fx := state.MachineConfig{
+		schema_version:             1
+		sequence_policy:            .strict_contiguous
+		duplicate_policy:           .reject
+		dedup_capacity_policy:      .reject_when_full
+		invariant_policy:           .none
+		max_dedup_ids:              8
+		max_effects_per_transition: max_int
+		max_id_bytes:               64
+		max_effect_payload_bytes:   256
+	}
+	if _ := bad_mcfg_fx.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_invalid_config
+		errors.destroy_error(err)
+	}
+}
+
+fn test_machine_reentrant_callback_rejected_atomically() ! {
+	cfg := state.MachineConfig{
+		schema_version:             1
+		sequence_policy:            .strict_monotonic
+		duplicate_policy:           .reject
+		dedup_capacity_policy:      .reject_when_full
+		invariant_policy:           .required
+		max_dedup_ids:              4
+		max_effects_per_transition: 4
+		max_id_bytes:               64
+		max_effect_payload_bytes:   256
+	}
+	mut rc := &ReentrantCtx{
+		fail_outer:  true
+		try_destroy: true
+	}
+	defer {
+		rc.snap.destroy()
+		rc.m.destroy()
+		unsafe { free(rc) }
+	}
+	rc.m = state.new_machine[AccountState, AccountCmd](AccountState{
+		balance: 100
+		tier:    1
+		active:  true
+	}, cfg, reentrant_reducer, reentrant_invariant, voidptr(rc))!
+	rc.has_m = true
+	rc.snap = rc.m.snapshot()!
+	rc.has_snap = true
+
+	// 1. Re-entrant step/prune/restore/replay/destroy inside reducer that fails outer step:
+	// all re-entrant calls must fail closed and m must remain 100% unchanged and initialized.
+	if mut tr := rc.m.step(state.Event[AccountCmd]{
+		meta:    state.EventMeta{
+			seq:            1
+			schema_version: 1
+			event_id:       'ev-1'
+		}
+		payload: AccountCmd{
+			delta: 10
+		}
+	}) {
+		tr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_transition_rejected
+		errors.destroy_error(err)
+	}
+	assert rc.step_err_code == state.err_transition_rejected
+	assert rc.prune_err_code == state.err_transition_rejected
+	assert rc.restore_err_code == state.err_transition_rejected
+	assert rc.replay_err_code == state.err_transition_rejected
+	assert rc.m.is_initialized()
+	assert rc.m.revision().value() == 0 && rc.m.last_seq() == 0
+	assert (rc.m.state()!).balance == 100
+	assert !rc.m.has_seen_event('nested-ev')
+
+	// 2. Re-entrant attempt inside reducer when outer step succeeds leaves clean committed state.
+	rc.fail_outer = false
+	rc.step_err_code = 0
+	mut tr_ok := rc.m.step(state.Event[AccountCmd]{
+		meta:    state.EventMeta{
+			seq:            1
+			schema_version: 1
+			event_id:       'ev-1'
+		}
+		payload: AccountCmd{
+			delta: 10
+		}
+	})!
+	defer {
+		tr_ok.destroy()
+	}
+	assert rc.step_err_code == state.err_transition_rejected
+	assert rc.m.is_initialized()
+	assert rc.m.revision().value() == 1 && rc.m.last_seq() == 1
+	assert (rc.m.state()!).balance == 110
+
+	// 3. Re-entrant attempt inside invariant during step() and restore() is rejected.
+	rc.in_invariant_check = true
+	rc.step_err_code = 0
+	mut tr_inv := rc.m.step(state.Event[AccountCmd]{
+		meta:    state.EventMeta{
+			seq:            2
+			schema_version: 1
+			event_id:       'ev-2'
+		}
+		payload: AccountCmd{
+			delta: 5
+		}
+	})!
+	defer {
+		tr_inv.destroy()
+	}
+	assert rc.step_err_code == state.err_transition_rejected
+	assert rc.m.revision().value() == 2 && (rc.m.state()!).balance == 115
+
+	rc.step_err_code = 0
+	rc.m.restore(&rc.snap)!
+	assert rc.step_err_code == state.err_transition_rejected
+	assert rc.m.is_initialized() && rc.m.revision().value() == 0 && (rc.m.state()!).balance == 100
+
+	// 4. Re-entrant attempt targeting m from inside m.replay() is rejected.
+	rc.in_invariant_check = false
+	rc.step_err_code = 0
+	mut evs := [
+		state.Event[AccountCmd]{
+			meta:    state.EventMeta{
+				seq:            1
+				schema_version: 1
+				event_id:       'rep-1'
+			}
+			payload: AccountCmd{
+				delta: 20
+			}
+		},
+	]
+	defer {
+		unsafe { evs.free() }
+	}
+	res := rc.m.replay(evs)!
+	assert rc.step_err_code == state.err_transition_rejected
+	assert res.state.balance == 120 && rc.m.revision().value() == 1
+
+	// 5. Failed restore invariant and failed replay must always reset in_callback guard so subsequent step() succeeds.
+	mut bad_snap := state.new_snapshot[AccountState](AccountState{
+		balance: -1
+		tier:    1
+		active:  true
+	}, state.new_revision(1), 1, 1)!
+	defer {
+		bad_snap.destroy()
+	}
+	if _ := rc.m.restore(&bad_snap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_invariant_violated
+		errors.destroy_error(err)
+	}
+	rc.fail_outer = true
+	mut bad_evs := [
+		state.Event[AccountCmd]{
+			meta:    state.EventMeta{
+				seq:            2
+				schema_version: 1
+				event_id:       'rep-fail'
+			}
+			payload: AccountCmd{
+				delta: 1
+			}
+		},
+	]
+	defer {
+		unsafe { bad_evs.free() }
+	}
+	if _ := rc.m.replay(bad_evs) {
+		assert false
+	} else {
+		assert errors.code_of(err) == state.err_transition_rejected
+		errors.destroy_error(err)
+	}
+	rc.fail_outer = false
+	mut tr_after := rc.m.step(state.Event[AccountCmd]{
+		meta:    state.EventMeta{
+			seq:            2
+			schema_version: 1
+			event_id:       'after-err'
+		}
+		payload: AccountCmd{
+			delta: 3
+		}
+	})!
+	defer {
+		tr_after.destroy()
+	}
+	assert tr_after.state.balance == 123 && rc.m.revision().value() == 2
+}

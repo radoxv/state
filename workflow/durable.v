@@ -120,6 +120,19 @@ fn (mut r Run) schedule_timer_internal(mut ctx bctx.Context, timer_id string, de
 // schedule_timer persists a user monotonic timer firing at now_ns + delay_ns and returns fire_at_ns.
 // Re-scheduling the same timer_id with identical delay_ns returns its original fire_at_ns idempotently.
 pub fn (mut r Run) schedule_timer(mut ctx bctx.Context, timer_id string, delay_ns u64) !u64 {
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized workflow run')
+	}
+	if r.closed {
+		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
+	}
 	fire_at_ns, _ := r.schedule_timer_internal(mut ctx, timer_id, delay_ns)!
 	return fire_at_ns
 }
@@ -131,6 +144,13 @@ pub fn (mut r Run) cancel_timer(mut ctx bctx.Context, timer_id string) ! {
 	}
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
 	}
 	check_wf_ctx(&ctx)!
 	if r.status_val == .awaiting_reconciliation {
@@ -168,6 +188,13 @@ pub fn (mut r Run) poll_timers(mut ctx bctx.Context) !TimerPollReport {
 	}
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
 	}
 	check_wf_ctx(&ctx)!
 	if r.status_val == .awaiting_reconciliation {
@@ -329,6 +356,19 @@ fn (mut r Run) register_compensation_internal(mut ctx bctx.Context, spec Compens
 
 // register_compensation durably appends a saga compensation action to the LIFO stack.
 pub fn (mut r Run) register_compensation(mut ctx bctx.Context, spec CompensationSpec) ! {
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized workflow run')
+	}
+	if r.closed {
+		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
+	}
 	_ = r.register_compensation_internal(mut ctx, spec)!
 }
 
@@ -340,7 +380,17 @@ pub fn (mut r Run) reconcile_compensation(mut ctx bctx.Context, idempotency_key 
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
+	}
 	check_wf_ctx(&ctx)!
+	if !error_code_fits_i32(error_code) {
+		return errors.new_literal(err_overflow, .invalid_input, 'compensation error_code outside i32 range')
+	}
 	if idempotency_key == '' || idempotency_key.len > r.max_id_bytes {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid compensation idempotency_key')
 	}
@@ -386,6 +436,13 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 	}
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
 	}
 	check_wf_ctx(&ctx)!
 	if r.status_val == .compensated {
@@ -451,8 +508,16 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 		r.compensations[idx].attempts = next_att
 		r.compensations[idx].status = .in_flight
 
+		mut comp_ok := false
+		mut comp_cb_code := 0
 		if _ := handler(mut ctx, r.compensations[idx].idempotency_key, r.compensations[idx].target,
 			r.compensations[idx].payload, user_data) {
+			comp_ok = true
+		} else {
+			comp_cb_code = errors.code_of(err)
+			errors.destroy_error(err)
+		}
+		if comp_ok {
 			after_now := r.clock.now_ns()
 			if after_now < r.last_observed_now_ns {
 				r.compensations[idx].status = .uncertain
@@ -481,8 +546,7 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 			r.compensations[idx].error_code = 0
 			executed++
 		} else {
-			cb_code := errors.code_of(err)
-			errors.destroy_error(err)
+			persisted_cb_code := clamp_error_code_i32(comp_cb_code)
 			after_now := r.clock.now_ns()
 			if after_now < r.last_observed_now_ns {
 				r.compensations[idx].status = .uncertain
@@ -496,7 +560,7 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 				kind:            .comp_failed
 				idempotency_key: r.compensations[idx].idempotency_key
 				attempt:         next_att
-				error_code:      i32(cb_code)
+				error_code:      persisted_cb_code
 				observed_now_ns: after_now
 			}
 			_ = r.append_wf_record(fail_rec) or {
@@ -509,7 +573,7 @@ pub fn (mut r Run) compensate(mut ctx bctx.Context, handler CompensationFn, user
 			}
 			r.last_observed_now_ns = after_now
 			r.compensations[idx].status = .failed
-			r.compensations[idx].error_code = cb_code
+			r.compensations[idx].error_code = int(persisted_cb_code)
 			return errors.new_literal(err_step_failed, .unavailable, 'saga compensation handler failed')
 		}
 	}
@@ -541,6 +605,13 @@ pub fn (mut r Run) checkpoint() !u64 {
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
 	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
+	}
 	snap_seq, _, _ := r.checkpoint_internal()!
 	return snap_seq
 }
@@ -552,6 +623,13 @@ pub fn (mut r Run) compact() !u64 {
 	}
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
 	}
 	reclaimed, _ := r.compact_internal()!
 	return reclaimed
