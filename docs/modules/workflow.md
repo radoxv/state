@@ -106,7 +106,7 @@
 | `magic` | `4 bytes` | `'WFS1'` |
 | `version` | `u16` | `2` (encoder emits `2`; decoder backward-compatibly reads both `1` and `2`) |
 | `header` | fields | `run_id`, `workflow_name`, `schema_version`, `clock_domain_id`, `clock_epoch`, `last_observed_now_ns`, `status`, `run_flags` (`u8` in v2: `had_comp_started` / `had_run_failed`), `next_timer_seq`, `next_comp_seq`, `run_error_code`, `output` |
-| `steps` | array | Complete step/receipt table (`step_name`, `idempotency_key`, `idempotency`, `effect_id`, `input`, `attempt`, `status`, `error_code`, `has_rng_state` (`u8` in v2), `rng_state`, `next_retry_at_ns`, `result_payload`) — rebuilds `ReceiptLedger` and retry RNG state losslessly |
+| `steps` | array | Complete step/receipt table (`step_name`, `idempotency_key`, `idempotency`, `effect_id`, `input`, `attempt`, `status`, `error_code`, `step_flags` (`u8` in v2: bit 0 = `has_rng_state`, bit 1 = `unbudgeted_retry`), `rng_state`, `next_retry_at_ns`, `result_payload`) — rebuilds `ReceiptLedger` and retry RNG/quota state losslessly |
 | `timers` | array | User timers (`timer_id`, `timer_seq`, `delay_ns`, `fire_at_ns`, `status`) |
 | `compensations` | array | Saga compensations (`comp_seq`, `idempotency_key`, `idempotency`, `target`, `payload`, `status`, `attempts`, `error_code`) |
 

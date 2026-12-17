@@ -2,6 +2,7 @@
 module state
 
 import base.errors
+import memory
 
 // ReducerFn[S, E] computes the next state S and stages declarative effects without I/O.
 pub type ReducerFn[S, E] = fn (&S, &Event[E], mut EffectCollector, voidptr) !S
@@ -24,6 +25,9 @@ pub fn (c TransitionConfig) validate() ! {
 	if c.schema_version == 0 || c.invariant_policy == .unset || c.max_effects_per_transition <= 0
 		|| c.max_id_bytes <= 0 || c.max_effect_payload_bytes <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid transition config')
+	}
+	if !memory.check_array_metadata_cap(c.max_effects_per_transition, u64(sizeof(Effect))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_effects_per_transition exceeds representable array capacity')
 	}
 }
 
@@ -298,6 +302,11 @@ pub fn (c MachineConfig) validate() ! {
 		|| c.max_effect_payload_bytes <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid machine config')
 	}
+	if !memory.check_array_metadata_cap(c.max_dedup_ids, u64(sizeof(string)))
+		|| !memory.check_array_metadata_cap(c.max_dedup_ids, u64(sizeof(u64)))
+		|| !memory.check_array_metadata_cap(c.max_effects_per_transition, u64(sizeof(Effect))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'machine config ceiling exceeds representable array capacity')
+	}
 }
 
 // MachineStats exposes descriptive counters for a Machine[S, E].
@@ -323,6 +332,7 @@ pub struct Machine[S, E] {
 	user_data   voidptr
 	initialized bool
 mut:
+	in_callback     bool
 	cur_state       S
 	cur_rev         Revision
 	cur_last_seq    u64
@@ -423,6 +433,9 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
+	if m.in_callback {
+		return errors.new_literal(err_transition_rejected, .conflict, 're-entrant machine call')
+	}
 	event.meta.validate(m.cfg.max_id_bytes)!
 	if event.meta.schema_version != m.cfg.schema_version {
 		return errors.new_literal(err_schema_mismatch, .conflict, 'event schema_version mismatch')
@@ -441,7 +454,9 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 		if m.cfg.duplicate_policy == .reject {
 			return errors.new_literal(err_duplicate_event, .conflict, 'duplicate event rejected')
 		}
-		m.ignored_count++
+		if m.ignored_count < max_u64 {
+			m.ignored_count++
+		}
 		return Transition[S]{
 			prev_revision: m.cur_rev
 			next_revision: m.cur_rev
@@ -480,6 +495,10 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 			free(ev_box)
 		}
 	}
+	m.in_callback = true
+	defer {
+		m.in_callback = false
+	}
 	next_state := m.reducer(&m.cur_state, &ev_box.ev, mut col, m.user_data) or {
 		col.destroy()
 		return err
@@ -503,7 +522,9 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 		}
 		m.dedup_ids[m.dedup_ids.len - 1] = clone_string_copy(event.meta.event_id)
 		m.dedup_seqs[m.dedup_seqs.len - 1] = event.meta.seq
-		m.dedup_evictions++
+		if m.dedup_evictions < max_u64 {
+			m.dedup_evictions++
+		}
 	} else {
 		m.dedup_ids << clone_string_copy(event.meta.event_id)
 		m.dedup_seqs << event.meta.seq
@@ -512,8 +533,13 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 	m.cur_state = next_state
 	m.cur_rev = next_rev
 	m.cur_last_seq = event.meta.seq
-	m.applied_count++
-	m.effects_count += u64(col.items.len)
+	if m.applied_count < max_u64 {
+		m.applied_count++
+	}
+	m.effects_count = memory.checked_add_u64(m.effects_count, u64(col.items.len)) or {
+		errors.destroy_error(err)
+		max_u64
+	}
 	return Transition[S]{
 		prev_revision: prev_rev
 		next_revision: next_rev
@@ -528,6 +554,9 @@ pub fn (mut m Machine[S, E]) step(event Event[E]) !Transition[S] {
 pub fn (mut m Machine[S, E]) prune_dedup_before(seq_floor u64) !int {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
+	}
+	if m.in_callback {
+		return errors.new_literal(err_transition_rejected, .conflict, 're-entrant machine call')
 	}
 	mut write_idx := 0
 	mut removed := 0
@@ -570,6 +599,9 @@ pub fn (mut m Machine[S, E]) restore(snap &Snapshot[S]) ! {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
+	if m.in_callback {
+		return errors.new_literal(err_transition_rejected, .conflict, 're-entrant machine call')
+	}
 	if !snap.is_valid() {
 		return errors.new_literal(err_snapshot_invalid, .invalid_input, 'invalid snapshot')
 	}
@@ -591,10 +623,13 @@ pub fn (mut m Machine[S, E]) restore(snap &Snapshot[S]) ! {
 		}
 	}
 	if m.cfg.invariant_policy == .required {
+		m.in_callback = true
 		m.invariant(&snap.val, m.user_data) or {
+			m.in_callback = false
 			errors.destroy_error(err)
 			return errors.new_literal(err_invariant_violated, .conflict, 'snapshot state invariant violated')
 		}
+		m.in_callback = false
 	}
 	mut new_ids := []string{cap: m.cfg.max_dedup_ids}
 	mut new_seqs := []u64{cap: m.cfg.max_dedup_ids}
@@ -629,9 +664,16 @@ pub fn (mut m Machine[S, E]) replay(events []Event[E]) !ReplayResult[S] {
 	if !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized machine')
 	}
+	if m.in_callback {
+		return errors.new_literal(err_transition_rejected, .conflict, 're-entrant machine call')
+	}
 	mut snap := m.snapshot()!
 	defer {
 		snap.destroy()
+	}
+	m.in_callback = true
+	defer {
+		m.in_callback = false
 	}
 	mut scratch := new_machine[S, E](m.cur_state, m.cfg, m.reducer, m.invariant, m.user_data)!
 	defer {
@@ -655,11 +697,24 @@ pub fn (mut m Machine[S, E]) replay(events []Event[E]) !ReplayResult[S] {
 	defer {
 		final_snap.destroy()
 	}
+	m.in_callback = false
 	m.restore(&final_snap)!
-	m.applied_count += applied
-	m.ignored_count += ignored
-	m.effects_count += emitted
-	m.dedup_evictions += scratch.dedup_evictions
+	m.applied_count = memory.checked_add_u64(m.applied_count, applied) or {
+		errors.destroy_error(err)
+		max_u64
+	}
+	m.ignored_count = memory.checked_add_u64(m.ignored_count, ignored) or {
+		errors.destroy_error(err)
+		max_u64
+	}
+	m.effects_count = memory.checked_add_u64(m.effects_count, emitted) or {
+		errors.destroy_error(err)
+		max_u64
+	}
+	m.dedup_evictions = memory.checked_add_u64(m.dedup_evictions, scratch.dedup_evictions) or {
+		errors.destroy_error(err)
+		max_u64
+	}
 	return ReplayResult[S]{
 		state:           m.cur_state
 		revision:        m.cur_rev
@@ -672,7 +727,7 @@ pub fn (mut m Machine[S, E]) replay(events []Event[E]) !ReplayResult[S] {
 
 // destroy frees owned dedup strings and buffers idempotently under -gc none.
 pub fn (mut m Machine[S, E]) destroy() {
-	if !m.initialized {
+	if !m.initialized || m.in_callback {
 		return
 	}
 	for i in 0 .. m.dedup_ids.len {

@@ -15,6 +15,13 @@ const workflow_snapshot_version_v2 = u16(2)
 const wfs_flag_had_comp_started = u8(1)
 const wfs_flag_had_run_failed = u8(2)
 const wfs_flag_valid_mask = u8(3)
+const wfs_step_flag_has_rng = u8(1)
+const wfs_step_flag_unbudgeted_retry = u8(2)
+const wfs_step_flag_valid_mask = u8(3)
+const min_wfs1_step_v1_bytes = u64(40)
+const min_wfs1_step_v2_bytes = u64(41)
+const min_wfs1_timer_bytes = u64(27)
+const min_wfs1_comp_bytes = u64(23)
 
 fn workflow_codec_limits(cfg RunConfig) !codec.Limits {
 	total_elems_a := memory.checked_add_u64(u64(cfg.max_steps), u64(cfg.max_timers)) or {
@@ -83,6 +90,7 @@ mut:
 	status           state.ReceiptStatus
 	error_code       int
 	has_rng_state    bool
+	unbudgeted_retry bool
 	rng_state        u64
 	next_retry_at_ns u64
 	result_payload   []u8
@@ -568,7 +576,8 @@ fn decode_wfj1_body(mut r codec.Reader, cfg RunConfig, mut rec WfRecord) ! {
 			rec.rng_state = r.read_u64_le() or { return map_codec_err(err) }
 			rec.next_retry_at_ns = r.read_u64_le() or { return map_codec_err(err) }
 			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
-			if rec.idempotency_key == '' || rec.attempt == 0 {
+			if rec.idempotency_key == '' || rec.attempt == 0
+				|| rec.next_retry_at_ns < rec.observed_now_ns {
 				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid step_failed_retryable fields')
 			}
 		}
@@ -613,6 +622,13 @@ fn decode_wfj1_body(mut r codec.Reader, cfg RunConfig, mut rec WfRecord) ! {
 			rec.observed_now_ns = r.read_u64_le() or { return map_codec_err(err) }
 			if rec.timer_id == '' || rec.timer_seq == 0 {
 				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid timer_scheduled fields')
+			}
+			expected_fire := memory.checked_add_u64(rec.observed_now_ns, rec.delay_ns) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_corrupt_history, .corrupt, 'timer_scheduled fire_at_ns overflow')
+			}
+			if rec.fire_at_ns != expected_fire {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'timer_scheduled fire_at_ns mismatch')
 			}
 		}
 		.timer_fired, .timer_canceled {
@@ -762,7 +778,14 @@ fn encode_wfs1_into(mut buf []u8, cfg RunConfig, r &Run) !int {
 		w.write_u32_le(st.attempt) or { return map_codec_err(err) }
 		w.write_u8(u8(st.status)) or { return map_codec_err(err) }
 		w.write_i32(i32(st.error_code)) or { return map_codec_err(err) }
-		w.write_u8(if st.has_rng_state { u8(1) } else { u8(0) }) or { return map_codec_err(err) }
+		mut step_flags := u8(0)
+		if st.has_rng_state {
+			step_flags |= wfs_step_flag_has_rng
+		}
+		if st.unbudgeted_retry {
+			step_flags |= wfs_step_flag_unbudgeted_retry
+		}
+		w.write_u8(step_flags) or { return map_codec_err(err) }
 		w.write_u64_le(st.rng_state) or { return map_codec_err(err) }
 		w.write_u64_le(st.next_retry_at_ns) or { return map_codec_err(err) }
 		w.write_length_prefixed(st.result_payload) or { return map_codec_err(err) }
@@ -826,15 +849,18 @@ fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, snap_ver u16, mut se
 	se.status = decode_receipt_status(rs_raw)!
 	se.error_code = int(r.read_i32() or { return map_codec_err(err) })
 	if snap_ver >= workflow_snapshot_version_v2 {
-		has_rng_raw := r.read_u8() or { return map_codec_err(err) }
-		if has_rng_raw > 1 {
-			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 has_rng_state flag')
+		step_flags_raw := r.read_u8() or { return map_codec_err(err) }
+		if (step_flags_raw & ~wfs_step_flag_valid_mask) != 0 {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 step flags')
 		}
-		se.has_rng_state = (has_rng_raw == 1)
+		se.has_rng_state = (step_flags_raw & wfs_step_flag_has_rng) != 0
+		se.unbudgeted_retry = ((step_flags_raw & wfs_step_flag_unbudgeted_retry) != 0)
+			|| (se.status == .failed_retryable && !se.has_rng_state)
 		se.rng_state = r.read_u64_le() or { return map_codec_err(err) }
 	} else {
 		se.rng_state = r.read_u64_le() or { return map_codec_err(err) }
-		se.has_rng_state = (se.status == .failed_retryable)
+		se.has_rng_state = (se.status == .failed_retryable && se.idempotency != .non_idempotent)
+		se.unbudgeted_retry = (se.status == .failed_retryable && se.idempotency == .non_idempotent)
 	}
 	se.next_retry_at_ns = r.read_u64_le() or { return map_codec_err(err) }
 	se.result_payload = read_wf_payload_owned(mut r, cfg.max_payload_bytes) or {
@@ -842,6 +868,21 @@ fn decode_wfs1_step_body(mut r codec.Reader, cfg RunConfig, snap_ver u16, mut se
 	}
 	if se.step_name == '' || se.idempotency_key == '' || se.attempt == 0 {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 step entry')
+	}
+	if se.idempotency == .non_idempotent {
+		if se.attempt > 1 {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 non_idempotent step attempt')
+		}
+		if snap_ver >= workflow_snapshot_version_v2 && se.has_rng_state {
+			// Tolerate 0.2.0 snapshots migrated from v1 where a reconciled non_idempotent
+			// .failed_retryable step carried has_rng_state = true on attempt 1.
+			if se.status == .failed_retryable {
+				se.has_rng_state = false
+				se.unbudgeted_retry = true
+			} else {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 non_idempotent step rng flag')
+			}
+		}
 	}
 	se.key_hash = wf_hash_str(se.idempotency_key)
 }
@@ -862,7 +903,7 @@ fn decode_wfs1_timer_body(mut r codec.Reader, cfg RunConfig, mut te TimerEntry) 
 	te.fire_at_ns = r.read_u64_le() or { return map_codec_err(err) }
 	ts_raw := r.read_u8() or { return map_codec_err(err) }
 	te.status = decode_timer_status(ts_raw)!
-	if te.timer_id == '' || te.timer_seq == 0 {
+	if te.timer_id == '' || te.timer_seq == 0 || te.fire_at_ns < te.delay_ns {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 timer entry')
 	}
 	te.id_hash = wf_hash_str(te.timer_id)
@@ -892,7 +933,8 @@ fn decode_wfs1_comp_body(mut r codec.Reader, cfg RunConfig, mut ce CompEntry) ! 
 	ce.status = decode_comp_status(cs_raw)!
 	ce.attempts = r.read_u32_le() or { return map_codec_err(err) }
 	ce.error_code = int(r.read_i32() or { return map_codec_err(err) })
-	if ce.comp_seq == 0 || ce.idempotency_key == '' || ce.target == '' {
+	if ce.comp_seq == 0 || ce.idempotency_key == '' || ce.target == ''
+		|| (ce.status != .registered && ce.attempts == 0) {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid WFS1 comp entry')
 	}
 	ce.key_hash = wf_hash_str(ce.idempotency_key)
@@ -952,31 +994,21 @@ fn decode_wfs1_timers(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot, ti
 			}
 		}
 	}
-	mut seq_buckets := []int{len: t_cap, cap: t_cap, init: -1}
-	defer {
-		unsafe {
-			if seq_buckets.cap > 0 {
-				seq_buckets.free()
-			}
-		}
-	}
 	mut max_timer_seq := u64(0)
 	for _ in 0 .. timer_count {
 		te := decode_wfs1_timer(mut r, cfg)!
-		seq_h := wf_hash_u64(te.timer_seq)
-		if wf_find_timer_in_buckets(id_buckets, snap.timers, te.timer_id, te.id_hash) >= 0
-			|| wf_find_timer_seq_in_buckets(seq_buckets, snap.timers, te.timer_seq, seq_h) >= 0 {
+		expected_seq := u64(snap.timers.len) + 1
+		if te.timer_seq != expected_seq
+			|| (te.status == .fired && te.fire_at_ns > snap.last_observed_now_ns)
+			|| wf_find_timer_in_buckets(id_buckets, snap.timers, te.timer_id, te.id_hash) >= 0 {
 			mut bad := te
 			bad.destroy()
-			return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate timer id or seq in WFS1')
+			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid or duplicate timer in WFS1')
 		}
-		if te.timer_seq > max_timer_seq {
-			max_timer_seq = te.timer_seq
-		}
+		max_timer_seq = te.timer_seq
 		last_idx := snap.timers.len
 		snap.timers << te
 		wf_insert_bucket(mut id_buckets, te.id_hash, last_idx)
-		wf_insert_bucket(mut seq_buckets, seq_h, last_idx)
 	}
 	return max_timer_seq
 }
@@ -997,31 +1029,20 @@ fn decode_wfs1_comps(mut r codec.Reader, cfg RunConfig, mut snap WfSnapshot, com
 			}
 		}
 	}
-	mut seq_buckets := []int{len: c_cap, cap: c_cap, init: -1}
-	defer {
-		unsafe {
-			if seq_buckets.cap > 0 {
-				seq_buckets.free()
-			}
-		}
-	}
 	mut max_comp_seq := u64(0)
 	for _ in 0 .. comp_count {
 		ce := decode_wfs1_comp(mut r, cfg)!
-		seq_h := wf_hash_u64(ce.comp_seq)
-		if wf_find_comp_in_buckets(key_buckets, snap.compensations, ce.idempotency_key, ce.key_hash) >= 0
-			|| wf_find_comp_seq_in_buckets(seq_buckets, snap.compensations, ce.comp_seq, seq_h) >= 0 {
+		expected_seq := u64(snap.compensations.len) + 1
+		if ce.comp_seq != expected_seq
+			|| wf_find_comp_in_buckets(key_buckets, snap.compensations, ce.idempotency_key, ce.key_hash) >= 0 {
 			mut bad := ce
 			bad.destroy()
-			return errors.new_literal(err_corrupt_history, .corrupt, 'duplicate comp key or seq in WFS1')
+			return errors.new_literal(err_corrupt_history, .corrupt, 'invalid or duplicate comp in WFS1')
 		}
-		if ce.comp_seq > max_comp_seq {
-			max_comp_seq = ce.comp_seq
-		}
+		max_comp_seq = ce.comp_seq
 		last_idx := snap.compensations.len
 		snap.compensations << ce
 		wf_insert_bucket(mut key_buckets, ce.key_hash, last_idx)
-		wf_insert_bucket(mut seq_buckets, seq_h, last_idx)
 	}
 	return max_comp_seq
 }
@@ -1060,34 +1081,131 @@ fn decode_wfs1_body(mut r codec.Reader, cfg RunConfig, snap_ver u16, mut snap Wf
 	}
 
 	step_count := r.read_u32_le() or { return map_codec_err(err) }
-	if step_count > u32(cfg.max_steps) {
-		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 step count exceeds max_steps')
+	min_step_b := if snap_ver >= workflow_snapshot_version_v2 {
+		min_wfs1_step_v2_bytes
+	} else {
+		min_wfs1_step_v1_bytes
+	}
+	if u64(step_count) > u64(cfg.max_steps) || u64(step_count) > u64(r.remaining()) / min_step_b {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 step count exceeds limit or remaining bytes')
 	}
 	snap.steps = []StepEntry{cap: int(step_count)}
 	decode_wfs1_steps(mut r, cfg, snap_ver, mut snap, int(step_count))!
 
 	timer_count := r.read_u32_le() or { return map_codec_err(err) }
-	if timer_count > u32(cfg.max_timers) {
-		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 timer count exceeds max_timers')
+	if u64(timer_count) > u64(cfg.max_timers)
+		|| u64(timer_count) > u64(r.remaining()) / min_wfs1_timer_bytes {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 timer count exceeds limit or remaining bytes')
 	}
 	snap.timers = []TimerEntry{cap: int(timer_count)}
 	max_timer_seq := decode_wfs1_timers(mut r, cfg, mut snap, int(timer_count))!
-	if snap.next_timer_seq <= max_timer_seq {
+	if snap.next_timer_seq != max_timer_seq + 1 {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid next_timer_seq in WFS1')
 	}
 
 	comp_count := r.read_u32_le() or { return map_codec_err(err) }
-	if comp_count > u32(cfg.max_compensations) {
-		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 comp count exceeds max_compensations')
+	if u64(comp_count) > u64(cfg.max_compensations)
+		|| u64(comp_count) > u64(r.remaining()) / min_wfs1_comp_bytes {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 comp count exceeds limit or remaining bytes')
 	}
 	snap.compensations = []CompEntry{cap: int(comp_count)}
 	max_comp_seq := decode_wfs1_comps(mut r, cfg, mut snap, int(comp_count))!
-	if snap.next_comp_seq <= max_comp_seq {
+	if snap.next_comp_seq != max_comp_seq + 1 {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'invalid next_comp_seq in WFS1')
 	}
 
 	if r.remaining() != 0 {
 		return errors.new_literal(err_corrupt_history, .corrupt, 'trailing bytes in WFS1 snapshot')
+	}
+	// Normalize v1 snapshots and 0.2.0 snapshots migrated from v1 where compensation execution
+	// evidence exists in compensations[] without the v2 had_comp_started flag set.
+	mut has_started_comp := false
+	for i in 0 .. snap.compensations.len {
+		if snap.compensations[i].attempts > 0 || snap.compensations[i].status != .registered {
+			has_started_comp = true
+			break
+		}
+	}
+	if !snap.had_comp_started && has_started_comp && snap.status !in [.running, .completed] {
+		snap.had_comp_started = true
+	}
+	if snap.had_comp_started && !has_started_comp {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 snapshot asserts had_comp_started without started compensation')
+	}
+	// Verify LIFO compensation partition: suffix [k+1..len) must be .completed,
+	// at most one pivot k may be unfinished/active, and prefix [0..k) must be untouched (.registered, attempts == 0).
+	mut saw_unfinished_comp := false
+	for i := snap.compensations.len - 1; i >= 0; i-- {
+		cp := &snap.compensations[i]
+		if !saw_unfinished_comp {
+			if cp.status != .completed {
+				saw_unfinished_comp = true
+			}
+		} else {
+			if cp.attempts > 0 || cp.status != .registered {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'WFS1 compensations violate LIFO execution order')
+			}
+		}
+	}
+	if snap.status != .completed && snap.output.len > 0 {
+		return errors.new_literal(err_corrupt_history, .corrupt, 'non-completed WFS1 snapshot carries completion output')
+	}
+	if snap.status == .running {
+		if snap.had_run_failed || snap.had_comp_started {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'running WFS1 snapshot has failure or compensation history')
+		}
+		for i in 0 .. snap.compensations.len {
+			if snap.compensations[i].attempts > 0 || snap.compensations[i].status != .registered {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'running WFS1 snapshot has executed compensation')
+			}
+		}
+	} else if snap.status == .completed {
+		if snap.had_run_failed || snap.had_comp_started {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'completed WFS1 snapshot has failure or compensation history')
+		}
+		for i in 0 .. snap.steps.len {
+			if snap.steps[i].status in [.pending, .uncertain] {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'completed WFS1 snapshot has incomplete step')
+			}
+		}
+		for i in 0 .. snap.compensations.len {
+			if snap.compensations[i].attempts > 0 || snap.compensations[i].status != .registered {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'completed WFS1 snapshot has executed compensation')
+			}
+		}
+	} else if snap.status == .failed {
+		if !snap.had_run_failed {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'failed WFS1 snapshot missing had_run_failed flag')
+		}
+	} else if snap.status == .compensating {
+		if !snap.had_comp_started {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'compensating WFS1 snapshot missing had_comp_started flag')
+		}
+	} else if snap.status == .awaiting_reconciliation {
+		mut has_unresolved := false
+		for i in 0 .. snap.steps.len {
+			if snap.steps[i].status in [.pending, .uncertain] {
+				has_unresolved = true
+				break
+			}
+		}
+		if !has_unresolved {
+			for i in 0 .. snap.compensations.len {
+				if snap.compensations[i].status in [.in_flight, .uncertain] {
+					has_unresolved = true
+					break
+				}
+			}
+		}
+		if !has_unresolved {
+			return errors.new_literal(err_corrupt_history, .corrupt, 'awaiting_reconciliation WFS1 snapshot has no unresolved item')
+		}
+	} else if snap.status == .compensated {
+		for i in 0 .. snap.compensations.len {
+			if snap.compensations[i].status != .completed {
+				return errors.new_literal(err_corrupt_history, .corrupt, 'compensated WFS1 snapshot has uncompleted compensation')
+			}
+		}
 	}
 }
 

@@ -437,7 +437,9 @@ pub fn (mut l ReceiptLedger) record(spec ReceiptSpec) !RecordOutcome {
 				}
 			}
 		}
-		l.evict_count++
+		if l.evict_count < max_u64 {
+			l.evict_count++
+		}
 	}
 	new_idx := l.entries.len
 	l.entries << ReceiptEntry{

@@ -302,16 +302,6 @@ fn wf_hash_str(s string) u64 {
 	return h
 }
 
-fn wf_hash_u64(x u64) u64 {
-	mut h := x ^ wf_fnv1a_offset_64
-	h ^= h >> 30
-	h *= wf_splitmix64_mul1
-	h ^= h >> 27
-	h *= wf_splitmix64_mul2
-	h ^= h >> 31
-	return h
-}
-
 fn wf_index_max_load(cap int) u64 {
 	if cap <= 0 {
 		return 0
@@ -489,44 +479,6 @@ fn (ix &WfKeyIndex) find_comp(comps []CompEntry, key string, h u64) int {
 	return wf_find_comp_in_buckets(ix.buckets, comps, key, h)
 }
 
-fn wf_find_timer_seq_in_buckets(buckets []int, timers []TimerEntry, seq u64, h u64) int {
-	if buckets.len == 0 {
-		return -1
-	}
-	mask := u64(buckets.len - 1)
-	mut slot := int(h & mask)
-	for _ in 0 .. buckets.len {
-		e_idx := buckets[slot]
-		if e_idx < 0 {
-			return -1
-		}
-		if timers[e_idx].timer_seq == seq {
-			return e_idx
-		}
-		slot = int((u64(slot) + 1) & mask)
-	}
-	return -1
-}
-
-fn wf_find_comp_seq_in_buckets(buckets []int, comps []CompEntry, seq u64, h u64) int {
-	if buckets.len == 0 {
-		return -1
-	}
-	mask := u64(buckets.len - 1)
-	mut slot := int(h & mask)
-	for _ in 0 .. buckets.len {
-		e_idx := buckets[slot]
-		if e_idx < 0 {
-			return -1
-		}
-		if comps[e_idx].comp_seq == seq {
-			return e_idx
-		}
-		slot = int((u64(slot) + 1) & mask)
-	}
-	return -1
-}
-
 fn (r &Run) wfs1_encoded_size() u64 {
 	hdr := wfs1_header_len(r.run_id_str, r.workflow_name_str, r.output_bytes)
 	body := sat_add_u64(sat_add_u64(r.wfs1_steps_bytes, r.wfs1_timers_bytes), r.wfs1_comps_bytes)
@@ -630,7 +582,8 @@ fn (r &Run) current_checkpoint_threshold() u64 {
 // counters atomically ONLY upon success. Returns (snap_seq, wfs1_bytes, elapsed_ns).
 fn (mut r Run) checkpoint_internal() !(u64, u64, u64) {
 	exact_sz := r.wfs1_encoded_size()
-	if exact_sz > r.journal_cfg.max_record_bytes || exact_sz > u64(max_int) {
+	if exact_sz > r.journal_cfg.max_record_bytes || exact_sz > max_journal_wire_record_bytes
+		|| exact_sz > u64(max_int) || !memory.check_array_metadata_cap(int(exact_sz), 1) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'workflow snapshot exceeds max_record_bytes')
 	}
 	measure_clock := r.checkpoint_cfg.policy != .manual
@@ -644,7 +597,10 @@ fn (mut r Run) checkpoint_internal() !(u64, u64, u64) {
 		}
 	}
 	n := encode_wfs1_into(mut buf, r.as_config(), r)!
-	mut snap := r.j.snapshot(buf[..n]) or { return map_journal_err(err) }
+	mut snap := r.j.snapshot(buf[..n]) or {
+		r.record_journal_io_err(err, true)
+		return map_journal_err(err)
+	}
 	snap_seq := snap.at_seq()
 	snap.destroy()
 	t1 := if measure_clock { r.clock.now_ns() } else { u64(0) }
@@ -673,7 +629,10 @@ fn (mut r Run) compact_internal() !(u64, u64) {
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'compact sequence overflow')
 	}
-	reclaimed := r.j.compact_before(floor_seq) or { return map_journal_err(err) }
+	reclaimed := r.j.compact_before(floor_seq) or {
+		r.record_journal_io_err(err, false)
+		return map_journal_err(err)
+	}
 	rewritten := r.j.size_bytes()
 	r.compactions_completed = sat_add_u64(r.compactions_completed, 1)
 	r.total_compaction_bytes_written = sat_add_u64(r.total_compaction_bytes_written, rewritten)
@@ -846,6 +805,13 @@ pub fn (mut r Run) maybe_checkpoint() !CheckpointOutcome {
 	}
 	if r.closed {
 		return errors.new_literal(err_closed, .closed, 'workflow run is closed')
+	}
+	if r.in_callback {
+		return errors.new_literal(err_invalid_state, .conflict, 're-entrant workflow call')
+	}
+	r.in_callback = true
+	defer {
+		r.in_callback = false
 	}
 	return r.evaluate_and_run_checkpoint()
 }
