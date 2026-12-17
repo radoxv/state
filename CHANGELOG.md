@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/state` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.2.1
 - Harden `state.TransitionConfig.validate()` and `state.MachineConfig.validate()` with `memory.check_array_metadata_cap` checks so unrepresentable `max_dedup_ids` / `max_effects_per_transition` ceilings fail closed with `err_invalid_config`, and saturate descriptive counters in `Machine` and `ReceiptLedger`.
 - Add re-entrancy guards (`in_callback`) across public mutating frames of `state.Machine[S, E]` and `state.workflow.Run` so reducer, invariant, step, retry-classifier, compensation, and custom clock/context callbacks cannot re-enter mutating operations (`err_transition_rejected` / `err_invalid_state`) or destroy active frames (preventing state/policy corruption, double execution, leaks, and UAF/SIGSEGV).
