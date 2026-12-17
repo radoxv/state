@@ -1,7 +1,7 @@
 Module {
 	name: 'state'
 	description: 'Explicit-lifetime pure deterministic state machines, declarative effects, idempotent receipts, and journal-backed durable workflow execution for V'
-	version: '0.2.0'
+	version: '0.2.1'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/state'
