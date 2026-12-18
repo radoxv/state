@@ -1159,3 +1159,82 @@ fn test_machine_reentrant_callback_rejected_atomically() ! {
 	}
 	assert tr_after.state.balance == 123 && rc.m.revision().value() == 2
 }
+
+struct StateTsanArg {
+mut:
+	worker_id int
+	final_bal i64
+	ok        bool
+}
+
+fn state_tsan_worker(raw voidptr) bool {
+	mut arg := unsafe { &StateTsanArg(raw) }
+	cfg := state.MachineConfig{
+		...default_machine_cfg()
+		max_dedup_ids: 32
+	}
+	mut m := state.new_machine[AccountState, AccountCmd](AccountState{
+		balance: 100
+		tier:    1
+		active:  true
+	}, cfg, account_reducer, account_invariant, unsafe { nil }) or {
+		errors.destroy_error(err)
+		return false
+	}
+	defer {
+		m.destroy()
+	}
+	for i := 1; i <= 16; i++ {
+		mut ev_id := fmt_dyn_ev(arg.worker_id * 100 + i)
+		mut tr := m.step(state.Event[AccountCmd]{
+			meta:    state.EventMeta{
+				seq:            u64(i)
+				schema_version: 1
+				event_id:       ev_id
+			}
+			payload: AccountCmd{
+				delta: i64(arg.worker_id + 1)
+			}
+		}) or {
+			unsafe { ev_id.free() }
+			errors.destroy_error(err)
+			return false
+		}
+		unsafe { ev_id.free() }
+		arg.final_bal = tr.state.balance
+		tr.destroy()
+	}
+	if m.revision().value() != 16 {
+		return false
+	}
+	arg.ok = true
+	return true
+}
+
+fn test_concurrent_independent_machines_tsan() {
+	worker_count := 4
+	mut args := []StateTsanArg{len: worker_count, cap: worker_count}
+	defer {
+		unsafe { args.free() }
+	}
+	for i := 0; i < worker_count; i++ {
+		args[i] = StateTsanArg{
+			worker_id: i
+		}
+	}
+	mut threads := []thread bool{cap: worker_count}
+	for i := 0; i < worker_count; i++ {
+		threads << spawn state_tsan_worker(voidptr(unsafe { &args[i] }))
+	}
+	mut results := threads.wait()
+	defer {
+		unsafe {
+			threads.free()
+			results.free()
+		}
+	}
+	assert results.len == worker_count
+	for i := 0; i < worker_count; i++ {
+		assert results[i] && args[i].ok && args[i].final_bal == 100 + i64(16 * (i + 1))
+	}
+}

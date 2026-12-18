@@ -147,7 +147,7 @@ make package                                  # reproducible source archive and 
 <details>
 <summary>Individual verification targets</summary>
 
-`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make check-ci`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
 
 </details>
 

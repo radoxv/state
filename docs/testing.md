@@ -57,3 +57,8 @@ Every module ships both focused unit/boundary/negative/fault tests
   lying storage controllers or external non-idempotent downstream APIs.
 - Ordinary CI is not the protected DRIFT release gate; see `docs/governance.md`
   and `docs/evidence.md`.
+
+## ThreadSanitizer (`make tsan` / `make check-ci`)
+
+- `make tsan` compiles and executes `state_test.v receipt_index_test.v workflow/checkpoint_test.v` under `-gc none -cc gcc -fsanitize=thread` (with `setarch "$(uname -m)" -R` and `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`) exercising concurrent `spawn` workers with `0` data races.
+- `make check-ci` runs `make check` followed by `make tsan` (matching Linux CI `run_tsan: true`).

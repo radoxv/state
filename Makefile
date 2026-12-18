@@ -17,7 +17,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test fmt vet lsan tsan check-ci lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -62,6 +62,19 @@ lsan: vmod-shim
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$out" >/dev/null; \
 	done
 
+
+TSAN_TESTS := state_test.v receipt_index_test.v workflow/checkpoint_test.v
+
+tsan: vmod-shim
+	@mkdir -p .build/tsan
+	@for f in $(TSAN_TESTS); do \
+		slug="$${f%.v}"; \
+		out=".build/tsan/$${slug//\//_}"; \
+		echo "[tsan] $$f"; \
+		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -skip-running -gc none -cc gcc -cflags '-O1 -g -fno-omit-frame-pointer -fsanitize=thread' -o "$$out" "$$f"; \
+		TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 setarch "$$(uname -m)" -R "$$out"; \
+	done
+
 # Verify external VMODULES consumer can import state + state.workflow,
 # compile cleanly, AND execute cleanly under both default GC and -gc none + ASan/LSan/UBSan.
 ext-probe: vmod-shim
@@ -104,6 +117,8 @@ bridge-provenance:
 	sha256sum -c --quiet tools/drift/bridges/drift_v/PROVENANCE.sha256
 
 check: check-imports check-docs ext-probe fmt vet test lsan lint drift-check drift-gate bridge-provenance
+
+check-ci: check tsan
 
 package:
 	tools/package.sh state '$(VERSION)' '$(EPOCH)' '$(OUT)' $(if $(BIN),'$(BIN)')
