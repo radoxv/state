@@ -8,7 +8,7 @@
 Pure deterministic state machines, declarative effects, receipt ledgers, and
 journal-backed step workflows for V.
 
-- **I/O-free state core (`import state`):** typed reducers (`Machine[S, E]`, `transition`, `replay`), declarative `Effect` emission, versioned `Snapshot[S]`, and `ReceiptLedger` depend only on `base.errors` and `memory`.
+- **I/O-free state core (`import state`):** typed reducers (`Machine[S, E]`, `transition`, `replay`), declarative effects, versioned snapshots, receipt ledgers, and [reversible quarantine with explicit TTL-based purge](docs/modules/state.md#quarantine-and-deferred-purge).
 - **Crash-recoverable workflows (`import state.workflow`):** journaled `Run` over `storage.journal` with `tasks.resilience.RetryPolicy` backoff, persistent timers, crash-in-flight reconciliation, and LIFO saga compensation.
 - **GC and `-gc none`:** owning machines, transitions, and workflow runs release resources via `destroy()`; Linux CI checks 0 leaks under ASan/LSan/UBSan.
 
@@ -116,7 +116,7 @@ reconciliation, and LIFO saga compensation (verified leak-free with `make lsan`)
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
-| [State](docs/modules/state.md) | `import state` | Pure `transition[S, E]`, `Machine[S, E]`, `Event[E]`, `Effect`/`EffectCollector`, `Snapshot[S]`, `replay`, `ReceiptLedger` |
+| [State](docs/modules/state.md) | `import state` | Pure `transition[S, E]`, `Machine[S, E]`, `Event[E]`, `Effect`/`EffectCollector`, `Snapshot[S]`, `replay`, `ReceiptLedger`, `QuarantineLedger` |
 | [Workflow](docs/modules/workflow.md) | `import state.workflow` | Journaled `Run`, `execute_step`, `RetryPolicy` backoff, persistent timers, crash reconciliation, LIFO compensations, opt-in adaptive cost-based checkpointing |
 
 ## Scope & Limits
@@ -124,6 +124,7 @@ reconciliation, and LIFO saga compensation (verified leak-free with `make lsan`)
 - **Callback purity:** root `state` performs no I/O, but V does not statically check callback purity; `ReducerFn` and `InvariantFn` must avoid side effects and wall-clock reads.
 - **No magic exactly-once:** external side effects cannot commit atomically with a local journal. A crash after `step_dispatched` transitions to `.uncertain` / `.awaiting_reconciliation` under `.mark_uncertain` (until `reconcile_step`), or performs attested retries under `.retry_if_deduplicated`.
 - **Durability inherits `storage.journal`:** `.buffered_write` is not `fsync`ed, and OS flush barriers cannot override volatile disk caches.
+- **Quarantine receipt persistence is caller-owned:** `QuarantineLedger` records receipts in memory; explicit purge invokes caller code and cannot roll back external side effects.
 
 ## Documentation
 
@@ -135,7 +136,7 @@ reconciliation, and LIFO saga compensation (verified leak-free with `make lsan`)
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 34
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 41
 cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
@@ -147,12 +148,12 @@ make package                                  # reproducible source archive and 
 <details>
 <summary>Individual verification targets</summary>
 
-`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make check-ci`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make coverage`, `make lsan`, `make tsan`, `make restart-check`, `make check-ci`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
 
 </details>
 
 Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
-checks, native Linux/Windows tests, Linux ASan/LSan/UBSan checks, `vlint`, and
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan checks and per-file line coverage, `vlint`, and
 DRIFT schema validation. The mutation-backed DRIFT gate runs locally and on
 protected releases.
 

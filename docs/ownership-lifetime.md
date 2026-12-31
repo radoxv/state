@@ -63,12 +63,13 @@ aliasing isolation and automatic rollback of those external allocations.
    `RetryPolicy.clock` borrow a `base.context.MonotonicClockRef`. When backed by
    `base.clock.ManualClock`, the `ManualClock` MUST outlive every `Run` that
    references its `monotonic_source()`.
+6. **`QuarantineLedger`:** owns its retained generations, target IDs, reasons, keys and receipts until idempotent `destroy()`. Entry and receipt views borrow ledger storage; a caller must copy their bytes before persisting them independently. A purge callback borrows its target ID only for the call.
 
 ---
 
 ## 3. Single-Owner Concurrency Contract
 
-- Both `state.Machine[S, E]` / `state.ReceiptLedger` and `state.workflow.Run`
+- `state.Machine[S, E]`, `state.ReceiptLedger`, `state.QuarantineLedger`, and `state.workflow.Run`
   are **single-owner / externally synchronized** types with **zero hidden
   background threads**.
 - Pure functions (`state.transition`, `state.replay`,
@@ -85,6 +86,7 @@ aliasing isolation and automatic rollback of those external allocations.
 |---|---|---|
 | `state` | `transition`, `Machine.step`, `Machine.restore`, `Machine.replay` | State `S`, `Revision`, `last_seq`, dedup table, and counters remain 100% unchanged; any effects emitted before reducer/invariant failure are freed with 0 leaks |
 | `state` | `ReceiptLedger.record`, `ReceiptLedger.reconcile` | Existing receipt entries, statuses, payloads, and capacity count remain 100% unchanged on conflict, limit-exceeded, or invalid input |
+| `state` | `QuarantineLedger.logical_delete`, `restore`, `purge_expired` | Invalid arguments and rejected transitions leave entries and receipts unchanged. Callback failure leaves that entry quarantined with no purge receipt; prior successful entries are not rolled back. The caller owns external retry safety and persistence. |
 | `state.workflow` | `start_*`, `resume_*`, `schedule_timer`, `cancel_timer`, `reconcile_step`, `register_compensation`, `complete`, `fail`, `cancel`, `checkpoint`, `compact` | Validation, context cancellation, capacity ceilings, nondeterministic replay, and invalid lifecycle state checks happen **before** journal append so failed calls leave journal and in-memory state unchanged |
 | `state.workflow` | `execute_step` / `execute_step_with_budget` / `apply_effect` | Validation, nondeterminism, cancellation, and `.uncertain` guards fail BEFORE `step_dispatched` (0 journal writes, 0 `StepFn` calls). If a storage I/O fault occurs **after** `step_dispatched` succeeded and `StepFn` executed, the step is explicitly marked `.uncertain` (and run enters `.awaiting_reconciliation` under `.mark_uncertain`) rather than falsely claiming rollback of an already-dispatched external side effect. Under opt-in `.fixed_interval` or `.adaptive_cost` checkpoint policies, any post-commit snapshot or compaction fault is reported solely in `CheckpointOutcome` (`.failed` / `.compact_failed`) without rolling back, masking, or marking the already-committed step `.uncertain`, and without resetting uncheckpointed replay debt when snapshot persistence fails (note: write/sync/torn-write faults during `storage.journal.snapshot()` fence the live journal handle so subsequent new appends fail pre-dispatch with `70111` until reopened; torn snapshot tails reopen automatically under `.truncate_corrupt_tail` and fail closed with `70110` under `.strict_fail`) |
 | `state.workflow` | `maybe_checkpoint` | Returns `Err` only on uninitialized (`70102`) or closed (`70103`) runs; snapshot/compaction storage, sync, or size-limit faults are reported in `CheckpointOutcome` without altering committed workflow state (underlying `storage.journal` fencing still applies on write/sync/torn-write faults) |

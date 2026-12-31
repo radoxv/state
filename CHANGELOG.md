@@ -4,6 +4,8 @@ All notable changes to `radoxv/state` are documented in this file.
 
 ## [Unreleased]
 
+- **State:** add bounded, reversible logical quarantine with TTLs, phase receipts, and explicit batch-limited physical purge. A failed callback leaves its target quarantined for retry.
+- **CI:** pin the reusable workflows to v1.0.12 and require at least 80% line coverage in every expected Linux library source file.
 - **CI:** `make restart-check` kills a workflow during step dispatch and verifies durable reconciliation and idempotent replay in fresh processes.
 
 

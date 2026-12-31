@@ -1,10 +1,10 @@
-# Module `state` (`state.v`, `machine.v`)
+# Module `state` (`state.v`, `machine.v`, `receipt.v`, `quarantine.v`)
 
 - **Import:** `import state`
 - **V6 Atlas Surface:** `state` (P1)
 - **DAG Layer:** Layer 0 (zero internal imports; strictly pure)
 - **External Runtime Imports:** `base.errors`, `memory` (ONLY — zero I/O, zero `storage`, zero `tasks`, zero `os`, zero `sync`)
-- **DRIFT Contracts:** [`.drift/contracts/state-core.toml`](../../.drift/contracts/state-core.toml), [`.drift/contracts/state-receipts.toml`](../../.drift/contracts/state-receipts.toml)
+- **DRIFT Contracts:** [state core](../../.drift/contracts/state-core.toml), [receipts](../../.drift/contracts/state-receipts.toml), [quarantine purge](../../.drift/contracts/state-quarantine-purge.toml)
 
 ## 1. Responsibilities
 
@@ -37,6 +37,7 @@
    identical re-record; `err_receipt_conflict` on divergent overwrite), and
    blocks blind overwriting of `.uncertain` receipts until explicit
    `reconcile(...)`.
+6. **[Quarantine and Deferred Purge](#quarantine-and-deferred-purge):** records a reversible logical deletion separately from explicit, TTL-gated physical cleanup.
 
 ## 2. Error Codes (`70000..70099`)
 
@@ -56,6 +57,9 @@
 | `err_receipt_conflict` | `70012` | `.conflict` | Conflicting overwrite of terminal receipt, blind `record()` over `.uncertain`, `pending -> pending`, regressive/non-consecutive attempt number, mismatched `effect_id`, or invalid `reconcile` target/source status |
 | `err_receipt_not_found` | `70013` | `.not_found` | `reconcile()` targeting an absent `idempotency_key` |
 | `err_snapshot_invalid` | `70014` | `.invalid_input` | Zero-value/invalid `Snapshot[S]`, `schema_version == 0`, or inconsistent `(rev, last_seq)` alignment (`rev == 0 && last_seq != 0` or `rev > last_seq`) |
+| `err_already_purged` | `70015` | `.conflict` | Restore or a new logical deletion for a physically purged target |
+| `err_quarantine_expired` | `70016` | `.conflict` | Restore at or after the quarantine expiry |
+| `err_quarantine_not_found` | `70017` | `.not_found` | Restore for an absent target |
 
 ## 3. Public API Surface
 
@@ -266,6 +270,21 @@ pub fn (mut l ReceiptLedger) record(spec ReceiptSpec) !RecordOutcome
 pub fn (mut l ReceiptLedger) reconcile(idempotency_key string, resolved_status ReceiptStatus, attempt u32, error_code int, result_payload []u8) !
 pub fn (mut l ReceiptLedger) destroy()
 ```
+
+### Quarantine and Deferred Purge
+
+Construct a `QuarantineLedger` with `new_quarantine_ledger(QuarantineConfig)`, specifying positive entry, target/key, reason and TTL limits and an explicit `PurgePolicy`. Use a consistent non-negative nanosecond clock. Both policies require an explicit purge call: `.manual_gc_only` accepts `ttl_ns == 0` to use the configured default; `.strict_ttl_required` requires a positive TTL on every logical deletion.
+
+| API | Behaviour |
+|---|---|
+| `logical_delete(idempotency_key, target_id, reason, now_ns, ttl_ns) !QuarantineEntryView` | Records quarantine and a success receipt, never invokes physical deletion. Same key, target, reason and effective TTL returns that generation's current state without extending its expiry. Divergent reuse returns `err_receipt_conflict`. |
+| `restore(target_id, now_ns) !QuarantineEntryView` | Restores an active quarantine at `quarantined_at_ns <= now_ns < expires_at_ns`, with a separate success receipt. A restored target can be quarantined again with a fresh key; a physically purged target cannot. |
+| `purge_expired(now_ns, max_batch, purge_cb, user_data) !PurgeReport` | Walks retained entries in insertion order, attempting at most `max_batch` callbacks for quarantined entries with `now_ns >= expires_at_ns`. Each failure consumes a slot without changing its entry or recording a purge receipt; other entries can still complete. `remaining_quarantined` includes entries not yet expired. |
+| `get(target_id) ?QuarantineEntryView`, `receipt(idempotency_key, phase) ?ReceiptView` | Return the latest target generation and a completed phase's receipt, respectively; `none` on absence. The receipt's one-byte payload identifies the phase; `effect_id` correlates the original logical receipt with the restore or purge receipt. |
+
+Target lookup and a purge scan are linear in retained history. The ledger does not evict terminal history: `max_entries` bounds all logical deletions, not just active quarantines. It owns its strings and receipts until idempotent `destroy()`; views borrow those bytes. It is single-owner, externally synchronized, and has no scheduler. Purge callbacks must not re-enter mutating methods or retain the borrowed target without copying it.
+
+The root ledger does not persist to disk. To make receipts durable, persist copies with their target and timing metadata in caller-owned storage. A callback error preserves only ledger state, not the external resource: callbacks must fail without deleting or make repeated deletion safe. A process crash between external deletion and receipt persistence is not an exactly-once commit.
 
 ## 4. Key Invariants & Exact Transition Matrices
 

@@ -16,10 +16,11 @@ owner-controlled DRIFT behavioural gates.
 | `make fmt` | Root `*.v`, `workflow/`, `examples/` | 0 formatting diffs (`v fmt -verify`) |
 | `make vet` | Per-file `v vet` across **all** `.v` files including `*_test.v` | 0 diagnostics (empty stdout/stderr) |
 | `make test` (`python3 tools/test.py`) | Every `*_test.v` + `examples/**/main.v` (GC default) | All unit, negative, crash-reopen, law, and example suites pass |
+| `make coverage` | Native root and workflow tests with Linux V line coverage | Every expected library source file has instrumented points and at least 80% coverage; missing reports fail |
 | `make lsan` | Every `*_test.v` and `examples/*/main.v` compiled under `-gc none` with GCC ASan/LSan/UBSan | **0 leaks** (`LSAN_OPTIONS=exitcode=23`), 0 ASan/UBSan/UAF/OOB findings |
 | `make lint` | Complete schema v2 policy in `vlint.toml` (`version = 2`, `gc_none = true`, `v_version = "0.5.3"`) | 0 errors and **0 warnings** |
-| `make drift-check` | `.drift/` config, `state-api@1` profile, and 4 contracts | `drift check .drift` passes with 0 findings |
-| `make drift-gate` | Local development DRIFT gate (`bridge-provenance` + `tools/drift/tests/` + contract mutants) | Both contracts `verified` and all mutants `killed` (owner approval required before green status) |
+| `make drift-check` | `.drift/` config, `state-api@1` profile, and 5 contracts | `drift check .drift` passes with 0 findings |
+| `make drift-gate` | Local development DRIFT gate (`bridge-provenance` + `tools/drift/tests/` + contract mutants) | All 5 contracts have current approval and verified cases; the gate also reports mutation results |
 | `make bridge-provenance` | `tools/drift/bridges/drift_v/PROVENANCE.sha256` | All vendored bridge SHA-256 digests match |
 
 ## Test Categories Required per Module
