@@ -202,6 +202,39 @@ fn test_quarantine_law_restore_window_and_purge_are_disjoint_at_boundary() ! {
 	}
 }
 
+struct QuarantineBatchProbe {
+mut:
+	attempts int
+}
+
+fn quarantine_mixed_batch_purge(user_data voidptr, target string) ! {
+	mut probe := unsafe { &QuarantineBatchProbe(user_data) }
+	probe.attempts++
+	if probe.attempts == 1 {
+		assert target == 'first'
+		return errors.new_literal(err_transition_rejected, .conflict, 'first purge failed')
+	}
+	assert probe.attempts == 2 && target == 'second'
+}
+
+fn test_quarantine_batch_continues_after_failure_without_exceeding_limit() ! {
+	mut l := new_quarantine_ledger(quarantine_config(.strict_ttl_required, 3))!
+	defer {
+		l.destroy()
+	}
+	first := l.logical_delete('k1', 'first', 'reason', 10, 5)!
+	_ = l.logical_delete('k2', 'second', 'reason', 10, 5)!
+	third := l.logical_delete('k3', 'third', 'reason', 10, 5)!
+	mut probe := QuarantineBatchProbe{}
+
+	report := l.purge_expired(15, 2, quarantine_mixed_batch_purge, &probe)!
+	assert report.scanned == 2 && report.purged == 1 && report.failed == 1
+	assert report.remaining_quarantined == 2 && probe.attempts == 2
+	assert l.get('first')? == first && l.receipt('k1', .physically_purged) == none
+	assert l.get('second')?.state == .physically_purged && l.receipt('k2', .physically_purged) != none
+	assert l.get('third')? == third && l.receipt('k3', .physically_purged) == none
+}
+
 fn quarantine_reentrant_purge(user_data voidptr, target string) ! {
 	mut ledger := unsafe { &QuarantineLedger(user_data) }
 	ledger.destroy()

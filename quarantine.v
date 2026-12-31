@@ -76,6 +76,7 @@ pub:
 
 // PurgeCallbackFn performs caller-owned physical deletion. Return an error only if
 // retry remains safe; the ledger cannot roll back external side effects.
+// Return uniquely owned errors (prefer base.errors); purge_expired consumes them with errors.destroy_error.
 pub type PurgeCallbackFn = fn (user_data voidptr, target_id string) !
 
 struct QuarantineEntry {
@@ -270,6 +271,8 @@ pub fn (mut l QuarantineLedger) restore(target_id string, now_ns i64) !Quarantin
 
 // purge_expired attempts at most max_batch expired entries, in insertion order.
 // A failed callback consumes a batch slot and leaves that entry and its receipts unchanged.
+// The ledger consumes the uniquely owned callback error with errors.destroy_error,
+// then continues with later expired entries if the batch still has room.
 pub fn (mut l QuarantineLedger) purge_expired(now_ns i64, max_batch int, purge_cb PurgeCallbackFn, user_data voidptr) !PurgeReport {
 	l.check_mutation(now_ns)!
 	if max_batch <= 0 || unsafe { purge_cb == nil } {
