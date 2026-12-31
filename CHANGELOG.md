@@ -4,16 +4,15 @@ All notable changes to `radoxv/state` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
 - **State:** add bounded, reversible logical quarantine with TTLs, phase receipts, and explicit batch-limited physical purge. A failed callback leaves its target quarantined for retry.
 - **CI:** pin the reusable workflows to v1.0.12 and require at least 80% line coverage in every expected Linux library source file.
 - **CI:** `make restart-check` kills a workflow during step dispatch and verifies durable reconciliation and idempotent replay in fresh processes.
-
-
-
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - **CI & Concurrency (`state_test.v`, `Makefile`, `.github/workflows/ci.yml`, `docs/testing.md`, `README.md`):** add multi-threaded `spawn` ThreadSanitizer tests under `-gc none`, add `make tsan` and `make check-ci`, and enable `run_tsan: true` in CI.
-- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage).
-- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+- **CI (`v_deps`):** sync to published BOM pins: `base@v0.4.1`, `collections@v0.3.2`, `memory@v0.4.0`, `kernels@v0.5.0`, `codec@v0.3.2`, `tasks@v0.5.1`, and `storage@v0.2.3`.
+- Bump `tools/drift/cli-version` to `0.19.0` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
 
 ## 0.2.1
 - Harden `state.TransitionConfig.validate()` and `state.MachineConfig.validate()` with `memory.check_array_metadata_cap` checks so unrepresentable `max_dedup_ids` / `max_effects_per_transition` ceilings fail closed with `err_invalid_config`, and saturate descriptive counters in `Machine` and `ReceiptLedger`.

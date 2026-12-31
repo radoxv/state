@@ -64,7 +64,7 @@
 ## 3. Public API Surface
 
 ```v
-pub const version = '0.2.1'
+pub const version = '0.3.0'
 
 pub enum SequencePolicy { unset, strict_contiguous, strict_monotonic }
 pub enum DuplicatePolicy { unset, reject, ignore_idempotent }
