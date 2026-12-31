@@ -4,6 +4,7 @@ All notable changes to `radoxv/state` are documented in this file.
 
 ## [Unreleased]
 
+- **CI:** `make restart-check` kills a workflow during step dispatch and verifies durable reconciliation and idempotent replay in fresh processes.
 
 
 
