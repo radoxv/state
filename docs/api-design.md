@@ -65,7 +65,8 @@ types. Avoid vague names (`Manager`, `Engine`, `Helper`, `Service`, `Impl`).
 ## 3. Absence, Errors, and Codes
 
 - Use `?T` ONLY for pure local non-fallible lookups (`ReceiptLedger.get`,
-  `Run.step_receipt`, `Run.timer_status`, `Run.next_timer_due_ns`).
+  `QuarantineLedger.get`, `QuarantineLedger.receipt`, `Run.step_receipt`,
+  `Run.timer_status`, `Run.next_timer_due_ns`).
 - Use `!T` with disjoint local codes (`70000..70099` for `state`,
   `70100..70199` for `state.workflow`) paired with canonical `base.errors.Code`
   categories via `errors.new_literal(...)`.

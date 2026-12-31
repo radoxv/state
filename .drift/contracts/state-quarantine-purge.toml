@@ -1,0 +1,115 @@
+drift = "0.3"
+id = "state-quarantine-purge"
+intent = "Record reversible logical quarantine, then physically purge expired targets only through an explicit bounded callback batch."
+
+[use]
+profile = "state-api@1"
+
+[scope]
+surface = "state.quarantine"
+writes = ["quarantine_ledger", "receipt_ledger"]
+reads = []
+indirect = ["caller_purge_callback"]
+
+[bind]
+code = ["quarantine.v"]
+
+[cases.quarantine-records-logical-receipt]
+at = ["unit"]
+writes = ["quarantine_ledger", "receipt_ledger"]
+when.operation = "logical_delete"
+when.text_arg = "object-a"
+when.text_extra = "delete-a"
+when.int_input = 100
+when.int_arg = 25
+then.ok = true
+then.text_output = "quarantined"
+then.int_output = 125
+then.bool_output = true
+
+[cases.quarantine-retry-is-idempotent-and-conflict-is-atomic]
+at = ["unit"]
+writes = []
+when.operation = "retry_conflict"
+when.text_arg = "object-a"
+when.text_extra = "delete-a"
+when.int_input = 100
+when.int_arg = 25
+then.ok = false
+then.error_code = "70012"
+then.category = "conflict"
+then.int_output = 125
+then.bool_output = true
+
+[cases.quarantine-restore-before-expiry-records-receipt]
+at = ["unit"]
+writes = ["quarantine_ledger", "receipt_ledger"]
+when.operation = "restore"
+when.text_arg = "object-a"
+when.int_input = 100
+when.int_arg = 25
+when.int_extra = 124
+then.ok = true
+then.text_output = "restored"
+then.bool_output = true
+
+[cases.quarantine-restore-after-purge-is-rejected]
+at = ["unit"]
+writes = []
+when.operation = "restore_after_purge"
+when.text_arg = "object-a"
+when.int_input = 100
+when.int_arg = 25
+when.int_extra = 125
+then.ok = false
+then.error_code = "70015"
+then.category = "conflict"
+then.text_output = "physically_purged"
+then.bool_output = true
+
+[cases.quarantine-purge-respects-expiry-and-batch]
+at = ["unit"]
+writes = ["quarantine_ledger", "receipt_ledger"]
+when.operation = "purge_batch"
+when.int_input = 100
+when.int_arg = 25
+when.int_extra = 125
+when.int_limit = 1
+then.ok = true
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 2
+then.items = ["expired-first"]
+then.bool_output = true
+
+[cases.quarantine-purge-callback-error-preserves-entry]
+at = ["unit"]
+writes = []
+when.operation = "callback_failure"
+when.text_arg = "object-a"
+when.int_input = 100
+when.int_arg = 25
+when.int_extra = 125
+then.ok = true
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 1
+then.text_output = "quarantined"
+then.bool_output = true
+
+[cases.quarantine-config-rejects-unset-and-invalid-bounds]
+at = ["unit"]
+writes = []
+when.operation = "config_rejection"
+when.int_arg = 51
+when.int_limit = 50
+then.ok = false
+then.error_code = "70001"
+then.category = "invalid_input"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:1b261c19076d"
+assurance_ref = "dr2a:a12d8dd5f560"
+by = "Lukasz Radkiewicz"
+at = 2026-12-31T15:03:20Z
