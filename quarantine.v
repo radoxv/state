@@ -94,11 +94,12 @@ mut:
 pub struct QuarantineLedger {
 	cfg QuarantineConfig
 mut:
-	entries     []QuarantineEntry
-	logical     ReceiptLedger
-	resolutions ReceiptLedger
-	quarantined int
-	in_purge    bool
+	entries           []QuarantineEntry
+	logical           ReceiptLedger
+	resolutions       ReceiptLedger
+	quarantined       int
+	in_purge          bool
+	next_purge_cursor int
 }
 
 // new_quarantine_ledger constructs a bounded ledger with no disk I/O.
@@ -269,7 +270,8 @@ pub fn (mut l QuarantineLedger) restore(target_id string, now_ns i64) !Quarantin
 	return l.entries[idx].view()
 }
 
-// purge_expired attempts at most max_batch expired entries, in insertion order.
+// purge_expired attempts at most max_batch expired entries in insertion order
+// until a callback fails, then rotates the starting position across batches.
 // A failed callback consumes a batch slot and leaves that entry and its receipts unchanged.
 // The ledger consumes the uniquely owned callback error with errors.destroy_error,
 // then continues with later expired entries if the batch still has room.
@@ -285,9 +287,15 @@ pub fn (mut l QuarantineLedger) purge_expired(now_ns i64, max_batch int, purge_c
 	mut scanned := 0
 	mut purged := 0
 	mut failed := 0
-	for i in 0 .. l.entries.len {
+	mut next := l.next_purge_cursor
+	for _ in 0 .. l.entries.len {
 		if scanned == max_batch {
 			break
+		}
+		i := next
+		next++
+		if next == l.entries.len {
+			next = 0
 		}
 		if l.entries[i].state != .quarantined || now_ns < l.entries[i].expires_at_ns {
 			continue
@@ -300,6 +308,9 @@ pub fn (mut l QuarantineLedger) purge_expired(now_ns i64, max_batch int, purge_c
 		}
 		l.resolve(i, .physically_purged)!
 		purged++
+	}
+	if failed > 0 || l.next_purge_cursor != 0 {
+		l.next_purge_cursor = next
 	}
 	return PurgeReport{
 		scanned:               scanned

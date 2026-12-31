@@ -235,6 +235,52 @@ fn test_quarantine_batch_continues_after_failure_without_exceeding_limit() ! {
 	assert l.get('third')? == third && l.receipt('k3', .physically_purged) == none
 }
 
+fn quarantine_fail_first(_ voidptr, target string) ! {
+	if target == 'first' {
+		return errors.new_literal(err_transition_rejected, .conflict, 'first purge failed')
+	}
+}
+
+fn test_quarantine_small_batches_rotate_past_persistent_failure() ! {
+	mut l := new_quarantine_ledger(quarantine_config(.strict_ttl_required, 3))!
+	defer {
+		l.destroy()
+	}
+	first := l.logical_delete('k1', 'first', 'reason', 10, 5)!
+	_ = l.logical_delete('k2', 'second', 'reason', 10, 5)!
+	_ = l.logical_delete('k3', 'third', 'reason', 10, 5)!
+
+	failed := l.purge_expired(15, 1, quarantine_fail_first, unsafe { nil })!
+	assert failed == PurgeReport{ scanned: 1, failed: 1, remaining_quarantined: 3 }
+	second := l.purge_expired(15, 1, quarantine_fail_first, unsafe { nil })!
+	assert second == PurgeReport{ scanned: 1, purged: 1, remaining_quarantined: 2 }
+	assert l.get('second')?.state == .physically_purged
+	assert l.get('third')?.state == .quarantined
+	third := l.purge_expired(15, 1, quarantine_fail_first, unsafe { nil })!
+	assert third == PurgeReport{ scanned: 1, purged: 1, remaining_quarantined: 1 }
+	assert l.get('third')?.state == .physically_purged
+	retried := l.purge_expired(15, 1, quarantine_fail_first, unsafe { nil })!
+	assert retried == PurgeReport{ scanned: 1, failed: 1, remaining_quarantined: 1 }
+	assert l.get('first')? == first && l.receipt('k1', .physically_purged) == none
+}
+
+fn quarantine_purge_ok(_ voidptr, _ string) ! {}
+
+fn test_quarantine_successful_batches_keep_insertion_order_as_entries_expire() ! {
+	mut l := new_quarantine_ledger(quarantine_config(.strict_ttl_required, 3))!
+	defer {
+		l.destroy()
+	}
+	_ = l.logical_delete('k1', 'first', 'reason', 10, 6)!
+	_ = l.logical_delete('k2', 'second', 'reason', 10, 5)!
+	_ = l.logical_delete('k3', 'third', 'reason', 10, 6)!
+	_ = l.purge_expired(15, 1, quarantine_purge_ok, unsafe { nil })!
+	assert l.get('second')?.state == .physically_purged
+	_ = l.purge_expired(16, 1, quarantine_purge_ok, unsafe { nil })!
+	assert l.get('first')?.state == .physically_purged
+	assert l.get('third')?.state == .quarantined
+}
+
 fn quarantine_reentrant_purge(user_data voidptr, target string) ! {
 	mut ledger := unsafe { &QuarantineLedger(user_data) }
 	ledger.destroy()
