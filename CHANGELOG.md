@@ -4,6 +4,8 @@ All notable changes to `radoxv/state` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.1
+
 - Rotate bounded quarantine purge batches after a callback failure so later
   expired entries can be purged even when an earlier callback keeps failing.
 
